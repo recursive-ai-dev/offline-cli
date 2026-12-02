@@ -1,0 +1,238 @@
+# clichat
+
+Local LLM chat CLI — runs GGUF models from `~/Downloads` purely on CPU, no networking required.
+
+## Features
+
+- **Pure CPU inference** — Uses `llama.cpp` with `n_gpu_layers=0`, no GPU needed
+- **No networking** — No downloads, no API calls, no loopback connections
+- **Recursive GGUF discovery & inspection** — Scans `~/Downloads` (or `--model-dir`), plus fast `clichat info` metadata and RAM estimation via `vocab_only=True`
+- **Context window protection** — Pre-flight token counting with `error`, `trim`, or `compact` overflow policies and local `/compact` summarization
+- **CPU & KV cache tuning** — `--threads-batch`, `--batch-size`, `--ubatch-size`, `--kv-type` (`f16`, `q8_0`, `q4_0`), `--mlock`, `--flash-attn`, and `--numa`
+- **Persistent config & presets** — `~/.config/clichat/config.toml` defaults + built-in (`precise`, `balanced`, `creative`, `coding`) and custom presets
+- **Interactive REPL** — Tab completion, bracketed paste & `Alt+Enter` multi-line editing, optional live Markdown streaming, message editing (`/edit`), conversation forks (`/fork`, `/switch`), session tags & search (`/load`), prompt/character cards (`@name`), inline `@file` / `/attach` injection, offline RAG (`/index`, `/rag`), and approval-gated local tools (`/tools`)
+- **Offline RAG, Benchmarking & Batch Eval** — Hybrid SQLite FTS5 + `llama.cpp` embedding indexes (`clichat index`), CPU sweeps (`clichat bench`), and reproducible `.jsonl`/`.csv` dataset runs (`clichat batch`)
+- **Unix-composable `ask`** — Piped `stdin`, `--file` context, `--stop`, `--json`, `--grammar`, `--json-schema`, `--stats` on `stderr`
+
+## Installation
+
+```bash
+pip install -e .
+```
+
+Or install with pipx for isolated environment:
+
+```bash
+pipx install -e .
+```
+
+## Usage
+
+### 1. Download a GGUF model
+
+Download any GGUF model to `~/Downloads` (top-level or in a subdirectory). Good sources:
+- [TheBloke on Hugging Face](https://huggingface.co/TheBloke)
+- [bartowski on Hugging Face](https://huggingface.co/bartowski) (newer, better quantizations)
+
+Example:
+```bash
+# Using hf (if installed)
+hf download bartowski/Llama-3.2-3B-Instruct-GGUF --local-dir ~/Downloads/Llama-3.2-3B-Instruct-GGUF
+
+# Or manually download .gguf file to ~/Downloads
+```
+
+### 2. List & inspect available models
+
+```bash
+clichat list
+clichat list --model-dir /path/to/models
+
+# Inspect metadata, training context, embedded chat template & RAM estimate
+clichat info
+clichat info 1 --ctx 8192 --kv-type q8_0 --template
+```
+
+### 3. Start interactive chat
+
+```bash
+clichat chat                        # Interactive model selection
+clichat chat 1                      # Use model #1 from list
+clichat chat model.gguf             # Use specific model by filename
+clichat chat /path/to/model.gguf    # Use explicit path to a GGUF file
+clichat chat --markdown --preset coding --kv-type q8_0 --ctx 8192
+```
+
+### 4. Single-shot Unix-composable prompts (`ask`)
+
+Model output is printed cleanly to `stdout`, while diagnostics and `--stats` go to `stderr`:
+
+```bash
+clichat ask "Explain quantum computing in simple terms"
+clichat ask -m 2 -s "Be concise." "Write a Python function for fibonacci"
+clichat ask --max-tokens 256 "Summarize REST vs GraphQL" > summary.txt
+
+# Pipe stdin and attach local files
+cat app.log | clichat ask "List the top errors"
+clichat ask -f src/app.py -f tests/test_app.py "Identify edge cases"
+
+# Constrained structured output for scripts
+clichat ask --json --preset precise --stats "Return {status, count} for: ok ok fail"
+clichat ask --json-schema ./schema.json "Extract entities from: ..."
+clichat ask --grammar ./reply.gbnf --stop "\n" "Answer yes or no"
+```
+
+### 5. Persistent Configuration & Presets
+
+Create and inspect `~/.config/clichat/config.toml` (override path via `CLICHAT_CONFIG`):
+
+```bash
+clichat config --init
+clichat config
+```
+
+Example `config.toml`:
+```toml
+ctx_size = 8192
+ctx_policy = "trim"
+kv_type = "q8_0"
+preset = "balanced"
+markdown = true
+show_speed = true
+
+[presets.story]
+temperature = 0.95
+top_k = 60
+min_p = 0.02
+repeat_penalty = 1.15
+```
+
+CLI flags always override `config.toml` and presets.
+
+## Interactive Commands
+
+| Command | Description |
+|---------|-------------|
+| `/help`, `/h` | Show help |
+| `/exit`, `/quit`, `/q` | Exit chat |
+| `/multiline`, `/ml` | Enter multi-line input (`/end` or Ctrl+D to send, `/cancel` to abort) |
+| `//text` | Send a literal message starting with `/` |
+| `/history [n]` | Show conversation history (or last `n` messages) |
+| `/edit [--replay\|--truncate] <idx> [text]` | Edit message `#idx` and regenerate/replay downstream turns |
+| `/undo`, `/back [n]` | Remove last `n` turns (default `1`) |
+| `/regen`, `/retry` | Regenerate the last assistant response |
+| `/compact [all\|focus]` | Summarize earlier turns locally into a compact context block |
+| `/fork <name>` | Fork the current conversation into a named branch |
+| `/branches` | List all branches stored in the active session |
+| `/switch <name>` | Switch to another branch in the active session |
+| `/clear` | Clear conversation history |
+| `/prompts` | List named prompt/character profiles in `~/.local/share/clichat/prompts` |
+| `/system [@name\|prompt\|clear]` | Set, load `@profile`, view, or clear top-level system prompt |
+| `/char [@name\|prompt\|clear]` | Set, load `@profile`, view, or clear character prompt |
+| `/charfile <path>` | Load plain text, YAML/Markdown frontmatter, or JSON character card |
+| `/attach <path[:start-end]\|clear>` | Attach local file/snippet to the next turn (or use `@path` inline) |
+| `/index <dir\|list\|rm>` | Build, list, or remove local RAG knowledge indexes |
+| `/rag [on\|off\|index]` | View, toggle, or switch active local RAG index |
+| `/tools [on\|off]` | Toggle sandboxed local tools (per-call approval required) |
+| `/model [num\|name]` | List models or switch model mid-chat |
+| `/info [model\|template]` | Inspect GGUF metadata, template, and RAM estimate |
+| `/context [size\|+n\|-n]` | Show, extend, or shorten context size and reload model |
+| `/ctx-policy [mode]` | View or set overflow policy (`error`, `trim`, `compact`) |
+| `/tokens`, `/usage` | Show token usage vs context window |
+| `/params` | Show current sampling and session parameters |
+| `/preset [name]` | List or apply sampling presets (`precise`, `balanced`, `creative`, `coding`, custom) |
+| `/set <param> <value>` | Set `temp`, `top_p`, `top_k`, `min_p`, `rp`, `max_tokens`, `seed`, `threads`, `threads_batch`, `kv_type`, `ctx_policy`, `markdown`, or `chat_format` |
+| `/markdown [on\|off]`, `/md` | Toggle Rich live Markdown rendering |
+| `/speed [on\|off]`, `/stats` | Toggle or display generation speed (`tok/s`, TTFT) |
+| `/tag [tags...\|rm\|clear]` | View or update session tags |
+| `/save <name\|path>` | Save session JSON (including branches/metadata) or export `.md` |
+| `/load [name\|search <q>\|tag:<t>]` | List with previews, search/filter, or restore saved sessions |
+
+Main prompt shortcuts: `Tab` completes commands, `/set` keys, presets, models, branches, `@profiles`, sessions, and file paths; `Alt+Enter`, trailing `\`, unclosed ```` ``` ```` fences, and bracketed paste allow direct multi-line input.
+
+### 6. Prompt & Character Cards and Inline Attachments
+
+Place reusable `.md`, `.txt`, `.yaml`, or `.json` (including V1/V2 character cards) profiles in `~/.local/share/clichat/prompts/` (or `$CLICHAT_PROMPT_DIR`), then load them with `--system @name`, `--char @name`, `/system @name`, or `/char @name`. Card sampling settings apply automatically unless overridden by CLI flags.
+
+During chat, pull local files or line slices directly into your turn:
+- Inline: `Review @src/app.py:10-40 for race conditions`
+- Queued: `/attach logs/error.log:1-80` then send your prompt
+
+### 7. Offline Local RAG, Sandboxed Tools, Benchmarking & Batch Eval
+
+```bash
+# Build a local hybrid index (SQLite FTS5 + llama.cpp embedding=True)
+clichat index ./docs --name docs
+clichat ask --index docs "How are sessions saved?"
+
+# Opt-in read-only local tools (requires per-call confirmation)
+clichat chat --tools --tools-root .
+clichat ask --tools --tools-root . "Find TODOs in clichat/"
+
+# Benchmark CPU pp/tg speed, TTFT, and peak RSS across ctx & threads
+clichat bench 1 --ctx 2048,4096 --threads 4,8 --json-out bench.json
+
+# Run reproducible dataset evaluation across models/quantizations
+clichat batch eval.jsonl -m model-q4.gguf -m model-q8.gguf --seed 42 -o out.jsonl
+```
+
+## Options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--model`, `-m` (`ask`) | Model filename, path, or list index | First discovered model |
+| `--model-dir` | Directory to scan (`CLICHAT_MODEL_DIR` env var) | `~/Downloads` |
+| `--ctx`, `-c` | Context window size | `4096` |
+| `--ctx-policy` | Pre-flight overflow policy (`error`, `trim`, `compact`) | `trim` |
+| `--threads`, `-t` | CPU threads (`0` = auto) | `0` |
+| `--threads-batch` | CPU threads for batch processing (`0` = auto) | `0` |
+| `--batch-size` | Logical batch size (`n_batch`) | `512` |
+| `--ubatch-size` | Physical micro-batch size (`n_ubatch`) | `512` |
+| `--kv-type` | KV cache type (`f16`, `q8_0`, `q4_0`) | `f16` |
+| `--mlock` / `--no-mlock` | Lock model weights in RAM | `False` |
+| `--flash-attn` / `--no-flash-attn` | Enable flash attention (auto-enabled for quantized KV) | Auto/`False` |
+| `--numa` | NUMA policy (`disabled`, `distribute`, `isolate`, `numactl`, `mirror`) | `disabled` |
+| `--preset` | Sampling preset (`precise`, `balanced`, `creative`, `coding`, or custom) | None |
+| `--temp` | Sampling temperature | `0.7` |
+| `--top-p` | Top-p sampling | `0.95` |
+| `--top-k` | Top-k sampling | `40` |
+| `--min-p` | Min-p sampling | `0.05` |
+| `--repeat-penalty` | Repeat penalty | `1.1` |
+| `--max-tokens` | Max tokens per response | Unlimited |
+| `--seed` | Random seed (`-1` = random) | `-1` |
+| `--system`, `-s` | System prompt | None |
+| `--char` | Character prompt prepended to prompt | None |
+| `--charfile` | Load character prompt from file | None |
+| `--chat-format` | Override `llama.cpp` chat format | Auto from GGUF |
+| `--speed` (`chat`) | Show generation speed metrics | `False` |
+| `--markdown` (`chat`) | Stream replies as live Rich Markdown | `False` |
+| `--file`, `-f` (`ask`) | Attach local file(s) as context (repeatable) | None |
+| `--stop` (`ask`) | Stop sequence (repeatable) | None |
+| `--json` (`ask`) | Constrain output to valid JSON | `False` |
+| `--grammar` (`ask`) | Path to GBNF grammar file | None |
+| `--json-schema` (`ask`) | Path to JSON schema file | None |
+| `--stats` (`ask`) | Print generation stats to `stderr` | `False` |
+| `--index` (`chat`, `ask`) | Enable offline RAG retrieval from named index | None |
+| `--rag-top-k` (`chat`, `ask`) | Number of local RAG chunks to retrieve | `4` |
+| `--embed-model` (`chat`, `ask`, `index`) | Dedicated GGUF model for local embeddings | Auto/active model |
+| `--tools` (`chat`, `ask`) | Enable opt-in sandboxed local tools (per-call approval) | `False` |
+| `--tools-root` (`chat`, `ask`) | Workspace directory for sandboxed local tools | Current dir |
+| `--version`, `-V` | Show version and exit | — |
+
+## Requirements
+
+- Python 3.10+
+- ~2-8 GB RAM depending on model size
+- No GPU, no internet connection required
+
+## How it works
+
+1. Scans `~/Downloads` recursively (or `--model-dir`) for `.gguf` files
+2. Loads model with `llama-cpp-python` (Python bindings for `llama.cpp`)
+3. Runs inference entirely on CPU (`n_gpu_layers=0`)
+4. No network calls — model weights loaded from local file only
+5. Uses `mmap` for efficient memory mapping of model file
+
+## License
+
+MIT — see [LICENSE](LICENSE).

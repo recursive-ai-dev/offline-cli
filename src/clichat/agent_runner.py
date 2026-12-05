@@ -34,7 +34,7 @@ def run_agent_turn(
     on_round_start: Optional[Callable[[int], None]] = None,
     undo_stack: Optional[List[FileChangeRecord]] = None,
     cancel_event: Optional[threading.Event] = None,
-    max_rounds: int = 12,
+    max_rounds: int = 50,
 ) -> Dict[str, Any]:
     """
     Execute one user turn in coding-agent mode with live streaming of thinking,
@@ -75,6 +75,9 @@ def run_agent_turn(
     final_content = ""
     cancelled = False
     rounds_run = 0
+    consecutive_empty = 0
+    last_call_sig: Optional[str] = None
+    repeat_count = 0
 
     try:
         for round_idx in range(1, max_rounds + 1):
@@ -237,14 +240,24 @@ def run_agent_turn(
                 visible_text, calls = parse_agent_tool_calls_from_text(visible_raw or raw_text)
 
             if not calls:
+                if not visible_text.strip() and round_idx < max_rounds and consecutive_empty < 2:
+                    consecutive_empty += 1
+                    convo.append(
+                        {
+                            "role": "user",
+                            "content": "You didn't output a response or a tool call. Continue with the task or provide your final answer.",
+                        }
+                    )
+                    continue
                 final_content = visible_text
                 break
+            consecutive_empty = 0
 
             if native_tools:
                 convo.append(
                     {
                         "role": "assistant",
-                        "content": visible_text or None,
+                        "content": visible_text or "",
                         "tool_calls": [
                             {
                                 "id": tc["id"],
@@ -293,6 +306,18 @@ def run_agent_turn(
                 if on_tool_end is not None:
                     on_tool_end(name, approved, output)
 
+                call_sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+                if call_sig == last_call_sig:
+                    repeat_count += 1
+                else:
+                    last_call_sig = call_sig
+                    repeat_count = 1
+                if repeat_count >= 3:
+                    output = (
+                        f"{output}\n\n[Note: You have called '{name}' with identical arguments "
+                        f"{repeat_count} times in a row. Try a different approach or conclude.]"
+                    )
+
                 if native_tools:
                     convo.append(
                         {
@@ -312,6 +337,44 @@ def run_agent_turn(
 
             if cancelled:
                 break
+
+        if not final_content and not cancelled:
+            convo.append(
+                {
+                    "role": "user",
+                    "content": "Maximum tool-call rounds reached. Summarize what you accomplished and any remaining steps.",
+                }
+            )
+            session._trim_tool_loop_context(convo, budget)
+            outbound = session._prepare_outbound_messages(convo, record_notice=True)
+            fin_kwargs: Dict[str, Any] = {
+                "messages": outbound,
+                "temperature": session.temperature,
+                "top_p": session.top_p,
+                "top_k": session.top_k,
+                "min_p": session.min_p,
+                "repeat_penalty": session.repeat_penalty,
+                "max_tokens": session.max_tokens,
+                "seed": session._effective_seed(),
+                "stream": False,
+            }
+            try:
+                fin_resp = session.llm.create_chat_completion(**fin_kwargs)
+                if isinstance(fin_resp, dict):
+                    choices = fin_resp.get("choices") or []
+                    if choices:
+                        msg = choices[0].get("message") or {}
+                        raw_fin = str(msg.get("content") or choices[0].get("text") or "")
+                        _, fin_visible = split_reasoning_and_content(
+                            raw_fin, initial_in_thinking=opens_thinking
+                        )
+                        final_content = fin_visible.strip() or raw_fin.strip()
+            except Exception:
+                pass
+            if not final_content:
+                final_content = f"Reached maximum tool rounds ({max_rounds})."
+            if on_content_delta is not None:
+                on_content_delta(final_content)
     except Exception:
         session.messages = saved_messages
         session._sync_active_branch()

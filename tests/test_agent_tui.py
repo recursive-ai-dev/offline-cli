@@ -172,6 +172,9 @@ def test_run_agent_turn_with_tool_call_and_thinking():
     session.branches = {}
     session.current_branch = "main"
     session._sys_support_cache = {}
+    session.ctx_policy = "trim"
+    session._sys_support_cache = {}
+    session.ctx_policy = "trim"
     session.last_prompt_notice = None
     session.last_context_notice = None
     session.last_stats = None
@@ -225,3 +228,97 @@ def test_textual_tui_mounts_and_handles_commands(tmp_path: Path):
             assert app.query_one("#sidebar").display is False
 
     asyncio.run(_run())
+
+
+def _make_fake_session(llm):
+    from clichat.chat import ChatSession
+
+    session = ChatSession.__new__(ChatSession)
+    session.llm = llm
+    session.messages = []
+    session.system_prompt = "You are a coding assistant."
+    session.char_prompt = None
+    session.chat_format = None
+    session.current_branch = "main"
+    session._sys_support_cache = {}
+    session.ctx_policy = "trim"
+    session.ctx_size = 4096
+    session.max_tokens = 256
+    session.temperature = 0.0
+    session.top_p = 0.9
+    session.top_k = 40
+    session.min_p = 0.05
+    session.repeat_penalty = 1.0
+    session.seed = 42
+    session.rag_index = None
+    session.rag_top_k = 3
+    session.rag_max_chars = 1000
+    session.branches = {}
+    session.active_branch = "main"
+    session.last_prompt_notice = None
+    session.last_context_notice = None
+    session.last_stats = None
+    session.total_completion_tokens = 0
+    session.total_gen_time_s = 0.0
+    session.total_turns = 0
+    session.created_at = "2026-01-01T00:00:00Z"
+    session.updated_at = "2026-01-01T00:00:00Z"
+    return session
+
+
+def test_run_agent_turn_autonomous_multi_round_and_empty_nudge(tmp_path: Path):
+    responses = [
+        [{"choices": [{"delta": {"content": '<tool_call>{"name":"calc","arguments":{"expression":"2+2"}}</tool_call>'}}]}],
+        [{"choices": [{"delta": {"content": "   "}}]}],  # empty -> should nudge
+        [{"choices": [{"delta": {"content": '<tool_call>{"name":"calc","arguments":{"expression":"4*3"}}</tool_call>'}}]}],
+        [{"choices": [{"delta": {"content": "Final result is 12."}}]}],
+    ]
+
+    class FakeLLM:
+        metadata = {}
+
+        def tokenize(self, b, add_bos=False):
+            return list(range(max(1, len(b) // 4)))
+
+        def create_chat_completion(self, **kwargs):
+            return iter(responses.pop(0))
+
+    session = _make_fake_session(FakeLLM())
+    approvals = []
+    res = run_agent_turn(
+        session,
+        "Compute 2+2 then 4*3",
+        workspace_root=tmp_path,
+        approval_fn=lambda n, a, s, p: approvals.append(n) or True,
+    )
+    assert approvals == ["calc", "calc"]
+    assert res["content"] == "Final result is 12."
+    assert res["rounds"] == 4
+    assert len(session.messages) == 3
+
+
+def test_run_agent_turn_max_rounds_finalizes_instead_of_rolling_back(tmp_path: Path):
+    class FakeLLM:
+        metadata = {}
+
+        def tokenize(self, b, add_bos=False):
+            return list(range(max(1, len(b) // 4)))
+
+        def create_chat_completion(self, **kwargs):
+            if kwargs.get("stream") is False:
+                return {"choices": [{"message": {"content": "Summarized progress after max rounds."}}]}
+            return iter(
+                [{"choices": [{"delta": {"content": '<tool_call>{"name":"calc","arguments":{"expression":"1+1"}}</tool_call>'}}]}]
+            )
+
+    session = _make_fake_session(FakeLLM())
+    res = run_agent_turn(
+        session,
+        "Loop",
+        workspace_root=tmp_path,
+        approval_fn=lambda n, a, s, p: True,
+        max_rounds=2,
+    )
+    assert res["rounds"] == 2
+    assert res["content"] == "Summarized progress after max rounds."
+    assert len(session.messages) == 3

@@ -341,9 +341,12 @@ def build_agent_system_prompt(root: Path) -> str:
         f"Workspace root: {root}",
         (
             "Guidelines:\n"
+            "- Work autonomously across multiple tool calls until the user's request is completely resolved and verified.\n"
+            "- Do not stop after a single tool call or ask the user to type 'continue'; keep calling tools until you have a complete, verified final answer.\n"
             "- Use tools (list_files, search_files, read_file, write_file, edit_file, run_command, calc) "
             "to inspect files before making claims or edits.\n"
             "- Prefer edit_file for targeted changes and write_file for new files.\n"
+            "- If a tool call fails or returns an error, inspect the error, adjust your approach, and try again.\n"
             "- Keep responses concise, accurate, and grounded in observed tool output."
         ),
     ]

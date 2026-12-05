@@ -2359,7 +2359,7 @@ class ChatSession:
         stop: Optional[List[str]] = None,
         response_format: Optional[dict] = None,
         grammar: Any = None,
-        max_rounds: int = 6,
+        max_rounds: int = 25,
     ) -> str:
         """Run a multi-turn local tool-calling loop with explicit per-call user approval."""
         assert self.llm is not None

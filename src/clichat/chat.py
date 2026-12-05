@@ -1,6 +1,7 @@
 """Chat session using llama-cpp-python for CPU-only GGUF inference."""
 
 import copy
+import hashlib
 import json
 import math
 import multiprocessing
@@ -25,6 +26,7 @@ from ._llama_compat import (
     set_context_threads,
 )
 from .rag import format_rag_prompt, query_index
+from .parsers import ToolLoopDetector
 from .tools import (
     TOOL_NAMES,
     TOOL_SCHEMAS,
@@ -2378,6 +2380,9 @@ class ChatSession:
         final_text = ""
         budget = self._prompt_budget(max_tokens)
 
+        # Tool loop detector (H4a)
+        loop_detector = ToolLoopDetector()
+
         for _ in range(max_rounds):
             self._trim_tool_loop_context(convo, budget)
             outbound = self._prepare_outbound_messages(convo, record_notice=True)
@@ -2432,6 +2437,7 @@ class ChatSession:
                 )
                 convo.append({"role": "assistant", "content": call_summary})
 
+            round_call_sigs: List[str] = []
             for tc in calls:
                 name = str(tc.get("name") or "").strip()
                 args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
@@ -2458,6 +2464,26 @@ class ChatSession:
                 if on_tool_result is not None:
                     on_tool_result(name, approved, output)
 
+                # Record call for loop detection (H4a)
+                call_sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+                outcome_hash = hashlib.md5(output.encode()).hexdigest()[:16]
+                round_call_sigs.append(call_sig)
+                loop_detector.record_call(call_sig, outcome_hash)
+
+                # Stage 1: Warning
+                warning = loop_detector.check_warning()
+                if warning:
+                    output = f"{output}\n\n{warning}"
+
+                # Stage 2: Circuit breaker
+                if loop_detector.check_circuit_breaker():
+                    output = (
+                        f"{output}\n\n[Loop detected: circuit breaker triggered. "
+                        f"Stopping tool execution and summarizing progress.]"
+                    )
+                    final_text = output
+                    break
+
                 if native_tools:
                     convo.append({
                         "role": "tool",
@@ -2470,6 +2496,13 @@ class ChatSession:
                         "role": "user",
                         "content": f"[Tool result: {name}]\n{output}\n\nContinue answering based on this result.",
                     })
+
+            # Record round signature for cycle detection
+            if round_call_sigs:
+                loop_detector.record_round(tuple(round_call_sigs))
+
+            if final_text:
+                break
 
         if not final_text and len(convo) > len(working_messages):
             # Finalize cleanly without tools if max_rounds ended on tool output.

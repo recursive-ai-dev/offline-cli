@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -35,6 +36,7 @@ from .agent_tools import (
     build_agent_system_prompt,
     get_git_branch,
     revert_last_file_change,
+    tool_requires_explicit_approval,
 )
 from .chat import ChatSession
 from .info import extract_model_info, probe_gguf_kind
@@ -288,6 +290,11 @@ class AssistantTurnCard(Vertical):
         self._md_stream: Any = None
         self._t_start = time.perf_counter()
 
+        # Serialized markdown drain loop (H2)
+        self._pending_md_chunks: List[str] = []
+        self._stream_closing = False
+        self._drain_task: Optional[asyncio.Task] = None
+
     def compose(self) -> ComposeResult:
         yield Static(f"Assistant · {self._model_label}", classes="turn-header")
         self._think_text = Static(Text(""))
@@ -317,24 +324,71 @@ class AssistantTurnCard(Vertical):
         if self._md_widget is not None:
             if self._md_stream is None:
                 self._md_stream = Markdown.get_stream(self._md_widget)
-            self.app.call_later(self._flush_md_chunk, delta)
+            # Queue delta for serialized drain loop
+            self._pending_md_chunks.append(delta)
+            if self._drain_task is None or self._drain_task.done():
+                self._drain_task = asyncio.create_task(self._drain_md_loop())
 
-    async def _flush_md_chunk(self, delta: str) -> None:
-        if self._md_stream is not None:
-            await self._md_stream.write(delta)
+    async def _drain_md_loop(self) -> None:
+        """Serialized async drain loop for markdown chunks."""
+        try:
+            while True:
+                # Wait for chunks or stream closing
+                while self._pending_md_chunks and not self._stream_closing:
+                    # Coalesce all pending chunks
+                    chunk = "".join(self._pending_md_chunks)
+                    self._pending_md_chunks.clear()
+                    if self._md_stream is not None and self.is_mounted:
+                        await self._md_stream.write(chunk)
+                        # Scroll only if transcript was already near bottom
+                        transcript = self.app.query_one("#transcript", VerticalScroll)
+                        # Check if user is scrolled to bottom (scroll_y near max)
+                        if transcript.scroll_y >= transcript.max_scroll_y - 5:
+                            transcript.scroll_end(animate=False)
+
+                if self._stream_closing:
+                    # Drain any remaining chunks before stopping
+                    if self._pending_md_chunks:
+                        chunk = "".join(self._pending_md_chunks)
+                        self._pending_md_chunks.clear()
+                        if self._md_stream is not None and self.is_mounted:
+                            await self._md_stream.write(chunk)
+                    break
+
+                # Wait for more chunks or closing signal
+                await asyncio.sleep(0.01)
+
+            # Stop the stream after all chunks drained
+            if self._md_stream is not None and self.is_mounted:
+                await self._md_stream.stop()
+                self._md_stream = None
+        except Exception:
+            # Ensure stream is cleaned up on error
+            if self._md_stream is not None:
+                try:
+                    await self._md_stream.stop()
+                except Exception:
+                    pass
+                self._md_stream = None
 
     def finalize(self, *, cancelled: bool = False, stats: Optional[Dict[str, Any]] = None) -> None:
         elapsed = time.perf_counter() - self._t_start
         if self._think_collapsible is not None and self._thinking_buf:
             self._think_collapsible.title = f"Thought ({elapsed:.1f}s)"
             self._think_collapsible.display = self._show_thinking
-        if self._md_stream is not None:
-            self.app.call_later(self._stop_stream)
+
+        # Signal drain loop to finish and stop stream
+        self._stream_closing = True
+        # If no drain task running, stop directly
+        if self._md_stream is not None and (self._drain_task is None or self._drain_task.done()):
+            # Schedule stop on event loop
+            self.app.call_later(self._stop_stream_direct)
         elif self._md_widget is not None and not self._content_buf:
             msg = "*[Cancelled]*" if cancelled else "*[No response]*"
             self._md_widget.update(msg)
 
-    async def _stop_stream(self) -> None:
+    async def _stop_stream_direct(self) -> None:
+        """Direct stream stop when no drain loop is running."""
         if self._md_stream is not None:
             await self._md_stream.stop()
             self._md_stream = None
@@ -475,6 +529,12 @@ class ClichatTUI(App[None]):
         self._current_tool_card: Optional[ToolCallCard] = None
         self._last_ctrl_c: float = 0.0
 
+        # Thread-safety locks and state flags (H2)
+        self._state_lock = threading.Lock()
+        self._session_lock = threading.RLock()
+        self._loading_model = False
+        self._unmounting = False
+
     def compose(self) -> ComposeResult:
         yield Static("clichat · offline coding agent", id="header-bar")
         with Horizontal(id="workspace-row"):
@@ -533,10 +593,35 @@ class ClichatTUI(App[None]):
             else:
                 self.action_choose_model()
 
+    def _safe_call_from_thread(self, fn: Callable[..., None], *args: Any) -> None:
+        """Safely call a UI function from a worker thread, checking mount state."""
+        with self._state_lock:
+            if self._unmounting or not self.is_running:
+                return
+        try:
+            self.call_from_thread(fn, *args)
+        except RuntimeError:
+            # App is shutting down; ignore
+            pass
+
     def on_unmount(self) -> None:
-        if self.session is not None:
-            self.session.close()
-            self.session = None
+        # Signal shutdown state first
+        with self._state_lock:
+            self._unmounting = True
+            # Wake up any waiting approval or cancel events
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            if self._pending_approval_event is not None:
+                self._pending_approval_result = False
+                self._pending_approval_event.set()
+
+        # Close session safely under lock
+        with self._session_lock:
+            if self.session is not None:
+                try:
+                    self.session.close()
+                finally:
+                    self.session = None
 
     def _post_system_note(self, text: str) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -598,16 +683,40 @@ class ClichatTUI(App[None]):
 
     @work(thread=True)
     def _load_model_async(self, model_path: Path) -> None:
-        self.call_from_thread(self._post_system_note, f"Loading {model_path.name}...")
+        with self._state_lock:
+            if self._unmounting:
+                return
+            self._loading_model = True
+
+        new_session = None
+        info = None
         try:
+            self._safe_call_from_thread(self._post_system_note, f"Loading {model_path.name}...")
             new_session = self.session_factory(model_path)
             new_session.set_system_prompt(build_agent_system_prompt(self.workspace_root))
-            info = extract_model_info(model_path)
+            info = extract_model_info(
+                getattr(new_session, "llm", None),
+                model_path,
+                target_ctx=getattr(new_session, "ctx_size", 4096),
+                kv_type=getattr(new_session, "kv_type", "f16"),
+            )
         except Exception as exc:
-            self.call_from_thread(
+            self._safe_call_from_thread(
                 self._post_system_note,
                 f"Failed to load {model_path.name}: {exc}",
             )
+            if new_session is not None:
+                new_session.close()
+        finally:
+            with self._state_lock:
+                self._loading_model = False
+
+        if info is None:
+            return  # Failed to load
+
+        if self._unmounting:
+            if new_session is not None:
+                new_session.close()
             return
 
         old = self.session
@@ -622,17 +731,22 @@ class ClichatTUI(App[None]):
                 pass
             old.close()
 
-        self.session = new_session
-        self.active_model_path = model_path
-        self.active_model_info = info
-        self.call_from_thread(self._on_model_loaded, model_path)
+        with self._session_lock:
+            if self._unmounting:
+                new_session.close()
+                return
+            self.session = new_session
+            self.active_model_path = model_path
+            self.active_model_info = info
+
+        self._safe_call_from_thread(self._on_model_loaded, model_path)
 
     def _on_model_loaded(self, model_path: Path) -> None:
         self._post_system_note(f"Ready: {model_path.name} (ctx={self.session.ctx_size if self.session else '?'})")
         self._refresh_header_and_sidebar()
 
     def action_choose_model(self) -> None:
-        if self._busy:
+        if self._busy or self._loading_model:
             self._post_system_note("Wait for current generation to finish before switching models.")
             return
         models = self.manager.list_models()
@@ -669,13 +783,14 @@ class ClichatTUI(App[None]):
         self._refresh_sidebar()
 
     def action_cancel_or_quit(self) -> None:
-        if self._busy and self._cancel_event is not None:
-            self._cancel_event.set()
-            if self._pending_approval_event is not None:
-                self._pending_approval_result = False
-                self._pending_approval_event.set()
-            self._post_system_note("Stopping generation...")
-            return
+        with self._state_lock:
+            if self._busy and self._cancel_event is not None:
+                self._cancel_event.set()
+                if self._pending_approval_event is not None:
+                    self._pending_approval_result = False
+                    self._pending_approval_event.set()
+                self._post_system_note("Stopping generation...")
+                return
         now = time.monotonic()
         if now - self._last_ctrl_c < 1.5:
             self.exit()
@@ -706,7 +821,7 @@ class ClichatTUI(App[None]):
 
         display_text = raw
         try:
-            expanded_text, attached_files = inject_attachments_into_message(raw)
+            expanded_text, attached_files = inject_attachments_into_message(raw, base_dir=self.workspace_root)
         except Exception as exc:
             self._post_system_note(f"File attachment error: {exc}")
             return
@@ -740,6 +855,9 @@ class ClichatTUI(App[None]):
             self._post_system_note("\n".join(lines))
             return
         if cmd == "/model":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
             if not arg:
                 self.action_choose_model()
                 return
@@ -760,6 +878,9 @@ class ClichatTUI(App[None]):
             self.action_toggle_sidebar()
             return
         if cmd == "/clear":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
             if self.session:
                 self.session.clear_history()
             for child in list(self.query_one("#transcript", VerticalScroll).children):
@@ -769,27 +890,47 @@ class ClichatTUI(App[None]):
             self._post_system_note("Conversation cleared.")
             return
         if cmd == "/compact":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
             if self.session:
-                try:
-                    res = self.session.compact_history()
-                    self._post_system_note(
-                        f"Compacted: {res.get('tokens_before')} -> {res.get('tokens_after')} tokens."
-                    )
-                    self._refresh_header_and_sidebar()
-                except Exception as exc:
-                    self._post_system_note(f"Compact failed: {exc}")
+                self._busy = True
+                self._cancel_event = threading.Event()
+
+                @work(thread=True)
+                def _compact_worker() -> None:
+                    try:
+                        res = self.session.compact_history()
+                        if res is not None:
+                            msg = f"Compacted: {res.get('tokens_before')} -> {res.get('tokens_after')} tokens."
+                        else:
+                            msg = "Not enough conversation history to compact."
+                    except Exception as exc:
+                        msg = f"Compact failed: {exc}"
+                    self._safe_call_from_thread(self._post_system_note, msg)
+                    self._safe_call_from_thread(self._refresh_header_and_sidebar)
+
+                _compact_worker()
             return
         if cmd == "/undo":
-            msg = revert_last_file_change(self.undo_stack)
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            with self._state_lock:
+                msg = revert_last_file_change(self.undo_stack)
             self._post_system_note(msg or "Nothing to undo.")
             self._refresh_sidebar()
             return
         if cmd == "/diff":
-            if not self.undo_stack:
-                self._post_system_note("No files modified in this session yet.")
-            else:
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            with self._state_lock:
+                if not self.undo_stack:
+                    self._post_system_note("No files modified in this session yet.")
+                    return
                 diffs = "\n\n".join(rec.diff_text or rec.rel_path for rec in self.undo_stack[-5:])
-                self._post_system_note(diffs)
+            self._post_system_note(diffs)
             return
         self._post_system_note(f"Unknown command: {cmd} (type /help)")
 
@@ -803,16 +944,29 @@ class ClichatTUI(App[None]):
         assert self.session is not None
 
         def _approval_fn(name: str, args: Dict[str, Any], summary: str, preview: str) -> bool:
-            if self.auto_approve:
+            if self.auto_approve and not tool_requires_explicit_approval(name, args):
                 return True
             if cancel_event.is_set():
                 return False
+
+            # Register approval event atomically under lock, abort if cancelled/unmounting
             ev = threading.Event()
-            self._pending_approval_event = ev
-            self._pending_approval_result = False
-            self.call_from_thread(self._show_permission_prompt, summary, preview)
-            ev.wait()
-            self._pending_approval_event = None
+            with self._state_lock:
+                if cancel_event.is_set() or self._unmounting:
+                    return False
+                self._pending_approval_event = ev
+                self._pending_approval_result = False
+
+            # Use bounded wait with periodic cancellation/unmount checks
+            self._safe_call_from_thread(self._show_permission_prompt, summary, preview)
+            while not ev.wait(timeout=0.1):
+                if cancel_event.is_set() or self._unmounting:
+                    with self._state_lock:
+                        self._pending_approval_event = None
+                    return False
+
+            with self._state_lock:
+                self._pending_approval_event = None
             return self._pending_approval_result
 
         def _on_thinking(delta: str) -> None:

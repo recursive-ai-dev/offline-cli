@@ -1,0 +1,15 @@
+llama-cpp-python>=0.2.70
+stable-diffusion-cpp-python>=0.4.0
+rich>=13.7.0
+textual>=0.80.0
+typer>=0.9.0
+
+[:python_version < "3.11"]
+tomli>=2.0.0
+
+[dev]
+pytest>=8.0.0
+ruff>=0.4.0
+
+[image]
+stable-diffusion-cpp-python>=0.4.0

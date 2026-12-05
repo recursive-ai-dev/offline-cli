@@ -82,14 +82,20 @@ def _strip_leading_open_think(text: str, *, initial_in_thinking: bool = False) -
 
     cleaned = _THINK_BLOCK_RE.sub(_collect, remaining)
     # Handle any unclosed trailing <think> (e.g., hit max_tokens mid-thought)
+    # Pick the earliest unclosed open tag index (preferring longest tag on tie).
+    best_idx = -1
+    best_tag_len = 0
     for open_tag in _THINK_OPEN_TAGS:
         idx = cleaned.find(open_tag)
         if idx != -1:
-            tail = cleaned[idx + len(open_tag) :].strip()
-            if tail:
-                thinking_parts.append(tail)
-            cleaned = cleaned[:idx]
-            break
+            if best_idx == -1 or idx < best_idx or (idx == best_idx and len(open_tag) > best_tag_len):
+                best_idx = idx
+                best_tag_len = len(open_tag)
+    if best_idx != -1:
+        tail = cleaned[best_idx + best_tag_len :].strip()
+        if tail:
+            thinking_parts.append(tail)
+        cleaned = cleaned[:best_idx]
 
     return "\n\n".join(p for p in thinking_parts if p), cleaned.strip()
 
@@ -139,8 +145,9 @@ class StreamingReasoningParser:
         if not chunk:
             return []
         self._buf += chunk
-        if self._at_start and len(self._buf) >= 12:
-            # Some models emit a redundant <think> even when prompt opened it
+        if self._at_start:
+            # Some models emit a redundant <think> even when prompt opened it.
+            # Check for any think-open tag prefix (not just 12-char heuristic).
             lead = self._buf.lstrip()
             for tag in _THINK_OPEN_TAGS:
                 if lead.startswith(tag):
@@ -212,8 +219,21 @@ class StreamingReasoningParser:
         return max(0, len(text) - max_hold)
 
 
-def _coerce_param_value(raw: str) -> Any:
-    """Coerce XML/text parameter values to bool/int/float/JSON when appropriate."""
+# String-schema parameter names that should never be coerced
+_STRING_SCHEMA_PARAMS = {
+    "path", "content", "old_string", "new_string", "command", "query",
+    "expression", "pattern",
+}
+
+def _coerce_param_value(raw: str, *, is_string_param: bool = False) -> Any:
+    """Coerce XML/text parameter values to bool/int/float/JSON when appropriate.
+
+    If ``is_string_param`` is True (for known string-schema parameters like
+    path, content, old_string, new_string, command, query, expression, pattern),
+    the raw string is returned without coercion.
+    """
+    if is_string_param:
+        return raw
     trimmed = raw.strip()
     if trimmed == "true":
         return True
@@ -238,17 +258,129 @@ def _coerce_param_value(raw: str) -> Any:
             return raw
     return raw
 
-
 def _parse_gemma4_args(body: str) -> Dict[str, Any]:
-    """Parse Gemma 4 ``key:<|"|>val<|"|>,num:123`` argument syntax."""
+    """Parse Gemma 4 ``key:<|"|>val<|"|>,num:123`` argument syntax with quote awareness."""
     args: Dict[str, Any] = {}
     i = 0
     n = len(body)
+
+    def _skip_ws_and_commas(idx: int) -> int:
+        while idx < n and body[idx] in " \t\r\n,":
+            idx += 1
+        return idx
+
+    def _parse_string(idx: int) -> tuple[str, int]:
+        """Parse a quoted string (double or single quotes) with escape handling."""
+        quote = body[idx]
+        idx += 1
+        start = idx
+        while idx < n:
+            if body[idx] == "\\" and idx + 1 < n:
+                idx += 2  # Skip escaped character
+            elif body[idx] == quote:
+                break
+            else:
+                idx += 1
+        return body[start:idx], idx + 1
+
+    def _parse_value(idx: int) -> tuple[Any, int]:
+        """Parse a value (string, object, array, or primitive)."""
+        idx = _skip_ws_and_commas(idx)
+        if idx >= n:
+            return None, idx
+
+        # Handle <|"|>...<|"|> quoted strings
+        if body.startswith('<|"|>', idx):
+            idx += 5
+            end = body.find('<|"|>', idx)
+            if end == -1:
+                val = body[idx:]
+                return val, n
+            val = body[idx:end]
+            return val, end + 5
+
+        # Handle JSON double-quoted strings
+        if body[idx] == '"':
+            val, idx = _parse_string(idx)
+            return val, idx
+        if body[idx] == "'":
+            val, idx = _parse_string(idx)
+            return val, idx
+
+        # Handle nested object
+        if body[idx] == "{":
+            depth = 0
+            start = idx
+            while idx < n:
+                if body[idx] == "{":
+                    depth += 1
+                elif body[idx] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        idx += 1
+                        break
+                elif body[idx] in '\"\'':
+                    # Skip quoted strings inside
+                    quote = body[idx]
+                    idx += 1
+                    while idx < n:
+                        if body[idx] == "\\" and idx + 1 < n:
+                            idx += 2
+                        elif body[idx] == quote:
+                            idx += 1
+                            break
+                        else:
+                            idx += 1
+                else:
+                    idx += 1
+            val = _parse_gemma4_args(body[start + 1 : idx - 1])
+            return val, idx
+
+        # Handle nested array
+        if body[idx] == "[":
+            depth = 0
+            start = idx
+            while idx < n:
+                if body[idx] == "[":
+                    depth += 1
+                elif body[idx] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        idx += 1
+                        break
+                elif body[idx] in '\"\'':
+                    quote = body[idx]
+                    idx += 1
+                    while idx < n:
+                        if body[idx] == "\\" and idx + 1 < n:
+                            idx += 2
+                        elif body[idx] == quote:
+                            idx += 1
+                            break
+                        else:
+                            idx += 1
+                else:
+                    idx += 1
+            raw_arr = body[start:idx].replace('<|"|>', '"')
+            try:
+                val = json.loads(raw_arr)
+            except Exception:
+                val = raw_arr
+            return val, idx
+
+        # Handle primitive (number, bool, identifier)
+        start = idx
+        while idx < n and body[idx] not in ",}":
+            idx += 1
+        raw = body[start:idx].strip()
+        # Check if this key is a string-schema parameter
+        is_str_param = key in _STRING_SCHEMA_PARAMS
+        val = _coerce_param_value(raw, is_string_param=is_str_param)
+        return val, idx
+
+    i = _skip_ws_and_commas(i)
     while i < n:
-        while i < n and body[i] in " \t\r\n,":
-            i += 1
-        if i >= n:
-            break
+        # Parse key
         colon = body.find(":", i)
         if colon == -1:
             break
@@ -256,56 +388,13 @@ def _parse_gemma4_args(body: str) -> Dict[str, Any]:
         if key.startswith('<|"|>') and key.endswith('<|"|>'):
             key = key[5:-5]
         i = colon + 1
-        while i < n and body[i] in " \t":
-            i += 1
-        if i >= n:
-            break
-        if body.startswith('<|"|>', i):
-            i += 5
-            end = body.find('<|"|>', i)
-            if end == -1:
-                val: Any = body[i:]
-                i = n
-            else:
-                val = body[i:end]
-                i = end + 5
-        elif body[i] == "{":
-            depth = 0
-            start = i
-            while i < n:
-                if body[i] == "{":
-                    depth += 1
-                elif body[i] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        i += 1
-                        break
-                i += 1
-            val = _parse_gemma4_args(body[start + 1 : i - 1])
-        elif body[i] == "[":
-            depth = 0
-            start = i
-            while i < n:
-                if body[i] == "[":
-                    depth += 1
-                elif body[i] == "]":
-                    depth -= 1
-                    if depth == 0:
-                        i += 1
-                        break
-                i += 1
-            raw_arr = body[start:i].replace('<|"|>', '"')
-            try:
-                val = json.loads(raw_arr)
-            except Exception:
-                val = raw_arr
-        else:
-            start = i
-            while i < n and body[i] not in ",}":
-                i += 1
-            val = _coerce_param_value(body[start:i])
+
+        # Parse value
+        val, i = _parse_value(i)
         if key:
             args[key] = val
+        i = _skip_ws_and_commas(i)
+
     return args
 
 
@@ -354,7 +443,9 @@ def parse_all_tool_calls(
             body = m.group(2)
             args: Dict[str, Any] = {}
             for pm in _QWEN_XML_PARAM_RE.finditer(body):
-                args[pm.group(1).strip()] = _coerce_param_value(pm.group(2))
+                param_name = pm.group(1).strip()
+                is_str_param = param_name in _STRING_SCHEMA_PARAMS
+                args[param_name] = _coerce_param_value(pm.group(2), is_string_param=is_str_param)
             norm = _normalize_call(fn_name, args, len(calls) + 1, allowed_names)
             if norm is not None:
                 calls.append(norm)
@@ -377,14 +468,18 @@ def parse_all_tool_calls(
             cleaned = cleaned[: m.start()] + cleaned[m.end() :]
 
     # 3. JSON inside <tool_call>, fenced blocks, or <|python_tag|>
+    # Use json.JSONDecoder().raw_decode for balanced brace extraction instead of regex.
+    decoder = json.JSONDecoder()
     for pattern in (_TOOL_CALL_JSON_RE, _FENCED_TOOL_RE, _PYTHON_TAG_RE):
         matches = list(pattern.finditer(cleaned))
         if not matches:
             continue
         kept = []
         for m in matches:
+            json_text = m.group(1)
             try:
-                parsed = json.loads(m.group(1))
+                # Use raw_decode to parse balanced JSON object, ignoring trailing text
+                parsed, _ = decoder.raw_decode(json_text)
             except Exception:
                 continue
             if not isinstance(parsed, dict):
@@ -419,3 +514,116 @@ def parse_all_tool_calls(
                     cleaned = ""
 
     return cleaned.strip(), calls
+
+
+class ToolLoopDetector:
+    """
+    Detects repetitive tool-call patterns to prevent infinite loops.
+
+    Tracks:
+    - Individual call signatures (name + args) with outcome hashes
+    - Round-level signatures (tuple of call_sigs in a round)
+    - Sliding window of recent (call_sig, outcome_hash) pairs
+
+    Detects:
+    - Consecutive repeats (period=1): A, A, A
+    - Alternating ping-pong cycles (period=2): A, B, A, B
+    - 3-step cycles (period=3): A, B, C, A, B, C
+    - Repeated identical (call_sig, outcome_hash) pairs in window
+
+    Two-stage response:
+    - Stage 1 (warning): append notice to tool result (3rd identical call/outcome or 2nd full cycle)
+    - Stage 2 (circuit-breaker): halt further tool rounds (5th identical call/outcome or 3rd unchanged cycle)
+    """
+
+    def __init__(
+        self,
+        *,
+        window_size: int = 10,
+        warning_call_threshold: int = 3,
+        circuit_breaker_call_threshold: int = 5,
+        warning_cycle_threshold: int = 2,
+        circuit_breaker_cycle_threshold: int = 3,
+    ) -> None:
+        self.window_size = window_size
+        self.warning_call_threshold = warning_call_threshold
+        self.circuit_breaker_call_threshold = circuit_breaker_call_threshold
+        self.warning_cycle_threshold = warning_cycle_threshold
+        self.circuit_breaker_cycle_threshold = circuit_breaker_cycle_threshold
+
+        # Sliding window of (call_sig, outcome_hash) pairs
+        self._history: List[Tuple[str, str]] = []
+        # Round-level signatures
+        self._round_sigs: List[Tuple[str, ...]] = []
+
+    def record_call(self, call_sig: str, outcome_hash: str) -> None:
+        """Record a tool call and its outcome."""
+        self._history.append((call_sig, outcome_hash))
+        if len(self._history) > self.window_size:
+            self._history.pop(0)
+
+    def record_round(self, call_sigs: Tuple[str, ...]) -> None:
+        """Record a round signature (tuple of call signatures)."""
+        self._round_sigs.append(call_sigs)
+        if len(self._round_sigs) > self.window_size:
+            self._round_sigs.pop(0)
+
+    def check_warning(self) -> Optional[str]:
+        """
+        Check if a warning notice should be appended.
+        Returns warning message or None.
+        """
+        # Check consecutive identical call+outcome
+        if len(self._history) >= self.warning_call_threshold:
+            recent = self._history[-self.warning_call_threshold:]
+            if all(h == recent[0] for h in recent):
+                call_sig, outcome_hash = recent[0]
+                return (
+                    f"[Loop warning: identical tool call '{call_sig}' with same outcome "
+                    f"repeated {self.warning_call_threshold} times. Try a different approach.]"
+                )
+
+        # Check alternating ping-pong cycle (period=2)
+        if len(self._round_sigs) >= 4:
+            # Check if last 2 rounds match the 2 rounds before them
+            if self._round_sigs[-2:] == self._round_sigs[-4:-2]:
+                if len(self._round_sigs) >= self.warning_cycle_threshold * 2:
+                    return (
+                        f"[Loop warning: detected alternating tool-call cycle of period 2 "
+                        f"({len(self._round_sigs[-2:])} rounds). Try a different approach.]"
+                    )
+
+        # Check 3-step cycle (period=3)
+        if len(self._round_sigs) >= 6:
+            if self._round_sigs[-3:] == self._round_sigs[-6:-3]:
+                if len(self._round_sigs) >= self.warning_cycle_threshold * 3:
+                    return (
+                        f"[Loop warning: detected 3-step tool-call cycle "
+                        f"({len(self._round_sigs[-3:])} rounds). Try a different approach.]"
+                    )
+
+        return None
+
+    def check_circuit_breaker(self) -> bool:
+        """
+        Check if tool loop should be halted (circuit breaker).
+        Returns True if loop should be broken.
+        """
+        # Check consecutive identical call+outcome
+        if len(self._history) >= self.circuit_breaker_call_threshold:
+            recent = self._history[-self.circuit_breaker_call_threshold:]
+            if all(h == recent[0] for h in recent):
+                return True
+
+        # Check full cycle repetition
+        if len(self._round_sigs) >= self.circuit_breaker_cycle_threshold * 2:
+            period = 2
+            if self._round_sigs[-period:] == self._round_sigs[-(period * 2):-period]:
+                return True
+
+        if len(self._round_sigs) >= self.circuit_breaker_cycle_threshold * 3:
+            period = 3
+            if self._round_sigs[-period:] == self._round_sigs[-(period * 2):-period]:
+                return True
+
+        return False

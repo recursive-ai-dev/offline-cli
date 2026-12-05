@@ -67,23 +67,32 @@ _GLOBAL_PROGRESS_CB_REF: Any = None
 
 
 def _ensure_progress_callback_registered() -> None:
-    """Register one persistent ctypes progress callback to avoid GC dangling-pointer crashes."""
+    """Register one persistent ctypes progress callback to avoid GC dangling-pointer crashes.
+
+    Uses double-checked locking to ensure the callback is registered exactly once
+    even under concurrent thread contention.
+    """
     global _PROGRESS_CB_REGISTERED, _GLOBAL_PROGRESS_CB_REF
-    if _PROGRESS_CB_REGISTERED or _sd_cpp is None or StableDiffusion is not _REAL_SD_CLS:
+    # Fast path: already registered
+    if _PROGRESS_CB_REGISTERED:
         return
+    # Slow path: acquire lock and check again
+    with _PROGRESS_LOCK:
+        if _PROGRESS_CB_REGISTERED or _sd_cpp is None or StableDiffusion is not _REAL_SD_CLS:
+            return
 
-    @_sd_cpp.sd_progress_callback
-    def _trampoline(step: int, steps: int, elapsed: float, _data: ctypes.c_void_p) -> None:
-        handler = _PROGRESS_HANDLER
-        if handler is not None:
-            try:
-                handler(int(step), int(steps), float(elapsed))
-            except Exception:
-                pass
+        @_sd_cpp.sd_progress_callback
+        def _trampoline(step: int, steps: int, elapsed: float, _data: ctypes.c_void_p) -> None:
+            handler = _PROGRESS_HANDLER
+            if handler is not None:
+                try:
+                    handler(int(step), int(steps), float(elapsed))
+                except Exception:
+                    pass
 
-    _GLOBAL_PROGRESS_CB_REF = _trampoline
-    _sd_cpp.sd_set_progress_callback(_GLOBAL_PROGRESS_CB_REF, ctypes.c_void_p(0))
-    _PROGRESS_CB_REGISTERED = True
+        _GLOBAL_PROGRESS_CB_REF = _trampoline
+        _sd_cpp.sd_set_progress_callback(_GLOBAL_PROGRESS_CB_REF, ctypes.c_void_p(0))
+        _PROGRESS_CB_REGISTERED = True
 
 
 def is_image_backend_available() -> bool:
@@ -710,8 +719,8 @@ class ImageSession:
         global _PROGRESS_HANDLER
         t_start = time.perf_counter()
         if StableDiffusion is _REAL_SD_CLS:
-            _ensure_progress_callback_registered()
             with _PROGRESS_LOCK:
+                _ensure_progress_callback_registered()
                 _PROGRESS_HANDLER = progress_callback
                 try:
                     images = self.sd.generate_image(**gen_kwargs)

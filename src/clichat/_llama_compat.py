@@ -3,9 +3,14 @@
 import contextlib
 import inspect
 import re
+import threading
 from typing import Any, Dict, List, Optional
 
 import llama_cpp
+
+# Guard probe_llama_load_error with a lock to prevent concurrent mutation of
+# process-global llama_cpp.llama_log_set C callbacks.
+_LOG_PROBE_LOCK = threading.Lock()
 
 try:
     from llama_cpp._utils import suppress_stdout_stderr as _real_suppress_stdout_stderr
@@ -108,68 +113,72 @@ def probe_llama_load_error(llama_cls: Any, model_path: str) -> Optional[str]:
     """
     Attempt a lightweight vocab_only verbose load while capturing llama.cpp log lines
     to surface the real C++ failure reason (e.g. 'unknown model architecture: aion').
+
+    Guarded by _LOG_PROBE_LOCK to prevent concurrent mutation of process-global
+    llama_cpp.llama_log_set C callbacks.
     """
-    if is_mock_object(llama_cls) or not model_path:
-        return None
-    log_cb_factory = getattr(llama_cpp, "llama_log_callback", None)
-    log_set = getattr(llama_cpp, "llama_log_set", None)
-    log_get = getattr(llama_cpp, "llama_log_get", None)
-    if not callable(log_cb_factory) or not callable(log_set):
-        return None
+    with _LOG_PROBE_LOCK:
+        if is_mock_object(llama_cls) or not model_path:
+            return None
+        log_cb_factory = getattr(llama_cpp, "llama_log_callback", None)
+        log_set = getattr(llama_cpp, "llama_log_set", None)
+        log_get = getattr(llama_cpp, "llama_log_get", None)
+        if not callable(log_cb_factory) or not callable(log_set):
+            return None
 
-    captured: List[str] = []
+        captured: List[str] = []
 
-    @log_cb_factory
-    def _capture(_level: int, text: bytes, _user_data: Any) -> None:
-        if text:
-            line = text.decode("utf-8", errors="replace").strip()
-            if line:
-                captured.append(line)
+        @log_cb_factory
+        def _capture(_level: int, text: bytes, _user_data: Any) -> None:
+            if text:
+                line = text.decode("utf-8", errors="replace").strip()
+                if line:
+                    captured.append(line)
 
-    prev_cb = None
-    prev_ud = None
-    if callable(log_get):
+        prev_cb = None
+        prev_ud = None
+        if callable(log_get):
+            try:
+                import ctypes
+
+                cb_val = log_cb_factory()
+                ud_val = ctypes.c_void_p()
+                log_get(ctypes.byref(cb_val), ctypes.byref(ud_val))
+                prev_cb, prev_ud = cb_val, ud_val
+            except Exception:
+                prev_cb = None
+
         try:
-            import ctypes
+            log_set(_capture, None)
+            try:
+                tmp = llama_cls(
+                    model_path=model_path,
+                    vocab_only=True,
+                    n_ctx=128,
+                    n_gpu_layers=0,
+                    verbose=True,
+                )
+                if hasattr(tmp, "close"):
+                    tmp.close()
+            except Exception:
+                pass
+        finally:
+            try:
+                if prev_cb is not None:
+                    log_set(prev_cb, prev_ud)
+                else:
+                    log_set(log_cb_factory(), None)
+            except Exception:
+                pass
 
-            cb_val = log_cb_factory()
-            ud_val = ctypes.c_void_p()
-            log_get(ctypes.byref(cb_val), ctypes.byref(ud_val))
-            prev_cb, prev_ud = cb_val, ud_val
-        except Exception:
-            prev_cb = None
-
-    try:
-        log_set(_capture, None)
-        try:
-            tmp = llama_cls(
-                model_path=model_path,
-                vocab_only=True,
-                n_ctx=128,
-                n_gpu_layers=0,
-                verbose=True,
-            )
-            if hasattr(tmp, "close"):
-                tmp.close()
-        except Exception:
-            pass
-    finally:
-        try:
-            if prev_cb is not None:
-                log_set(prev_cb, prev_ud)
-            else:
-                log_set(log_cb_factory(), None)
-        except Exception:
-            pass
-
-    for line in captured:
-        low = line.lower()
-        if "unknown model architecture" in low or "error loading model" in low or "failed to load" in low:
-            # Strip noisy C function prefix if present
-            if ":" in line and line.startswith("llama_"):
-                return line.split(":", 1)[1].strip()
-            return line
-    return captured[-1] if captured else None
+        for line in captured:
+            low = line.lower()
+            if "unknown model architecture" in low or "error loading model" in low or "failed to load" in low:
+                # Strip noisy C function prefix if present
+                if ":" in line and line.startswith("llama_"):
+                    return line.split(":", 1)[1].strip()
+                return line
+        return captured[-1] if captured else None
 
 
 def create_llama_instance(

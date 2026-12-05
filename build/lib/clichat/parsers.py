@@ -1,0 +1,629 @@
+"""Multi-format reasoning (<think>, Gemma4 channels) and tool-call parsers."""
+
+import json
+import re
+from typing import Any, Collection, Dict, List, Optional, Tuple
+
+# Tag pairs for reasoning blocks across model families:
+# - <think>...</think> (Qwen3, Qwen3.5, LFM3, SmolLM3, DeepSeek-R1)
+# - <|channel>thought\n...<channel|> (Gemma 4)
+_THINK_OPEN_TAGS = ("<think>", "<|channel>thought\n", "<|channel>thought")
+_THINK_CLOSE_TAGS = ("</think>", "<channel|>")
+
+_THINK_BLOCK_RE = re.compile(
+    r"(?:<think>(.*?)</think>|<\|channel>thought\s*(.*?)<channel\|>)",
+    re.DOTALL,
+)
+
+# Tool call patterns across model families:
+# 1. JSON inside <tool_call>{...}</tool_call> (SmolLM3 / fallback)
+_TOOL_CALL_JSON_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+# 2. Qwen3.5 / LFM3 XML-ish tool call:
+# <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>
+_QWEN_XML_CALL_RE = re.compile(
+    r"<tool_call>\s*<function=([A-Za-z0-9_.\-]+)>(.*?)</function>\s*</tool_call>",
+    re.DOTALL,
+)
+_QWEN_XML_PARAM_RE = re.compile(
+    r"<parameter=([A-Za-z0-9_.\-]+)>\n?(.*?)\n?</parameter>",
+    re.DOTALL,
+)
+
+# 3. Gemma 4 tool call:
+# <|tool_call>call:NAME{key:<|"|>val<|"|>,num:123}<tool_call|>
+_GEMMA4_CALL_RE = re.compile(
+    r"<\|tool_call>\s*call:([A-Za-z0-9_.\-]+)\s*\{(.*?)\}\s*<tool_call\|>",
+    re.DOTALL,
+)
+
+# 4. Fenced JSON / tool_call blocks & <|python_tag|>
+_FENCED_TOOL_RE = re.compile(r"```(?:tool_call|json)\s*(\{.*?\})\s*```", re.DOTALL)
+_PYTHON_TAG_RE = re.compile(r"<\|python_tag\|>\s*(\{.*\})", re.DOTALL)
+
+
+def _strip_leading_open_think(text: str, *, initial_in_thinking: bool = False) -> Tuple[str, str]:
+    """
+    Separate reasoning from visible content in a complete response string.
+
+    If ``initial_in_thinking`` is True (because the chat template pre-opened
+    ``<think>`` in the generation prompt), text before the first closing tag is
+    treated as reasoning even without an opening tag.
+    """
+    thinking_parts: List[str] = []
+    remaining = text
+
+    if initial_in_thinking:
+        # Check if model also emitted an explicit <think> right at the start anyway
+        stripped_lead = remaining.lstrip()
+        for open_tag in _THINK_OPEN_TAGS:
+            if stripped_lead.startswith(open_tag):
+                remaining = stripped_lead[len(open_tag) :]
+                break
+        close_idx = -1
+        close_len = 0
+        for close_tag in _THINK_CLOSE_TAGS:
+            idx = remaining.find(close_tag)
+            if idx != -1 and (close_idx == -1 or idx < close_idx):
+                close_idx = idx
+                close_len = len(close_tag)
+        if close_idx != -1:
+            thinking_parts.append(remaining[:close_idx].strip())
+            remaining = remaining[close_idx + close_len :]
+        else:
+            # Model exhausted max_tokens before closing </think>
+            return remaining.strip(), ""
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = match.group(1) if match.group(1) is not None else (match.group(2) or "")
+        if inner.strip():
+            thinking_parts.append(inner.strip())
+        return ""
+
+    cleaned = _THINK_BLOCK_RE.sub(_collect, remaining)
+    # Handle any unclosed trailing <think> (e.g., hit max_tokens mid-thought)
+    # Pick the earliest unclosed open tag index (preferring longest tag on tie).
+    best_idx = -1
+    best_tag_len = 0
+    for open_tag in _THINK_OPEN_TAGS:
+        idx = cleaned.find(open_tag)
+        if idx != -1:
+            if best_idx == -1 or idx < best_idx or (idx == best_idx and len(open_tag) > best_tag_len):
+                best_idx = idx
+                best_tag_len = len(open_tag)
+    if best_idx != -1:
+        tail = cleaned[best_idx + best_tag_len :].strip()
+        if tail:
+            thinking_parts.append(tail)
+        cleaned = cleaned[:best_idx]
+
+    return "\n\n".join(p for p in thinking_parts if p), cleaned.strip()
+
+
+def split_reasoning_and_content(
+    text: str, *, initial_in_thinking: bool = False
+) -> Tuple[str, str]:
+    """Return ``(thinking_text, visible_content)`` from a raw model response."""
+    if not text:
+        return "", ""
+    return _strip_leading_open_think(text, initial_in_thinking=initial_in_thinking)
+
+
+def template_opens_thinking(template: Optional[str]) -> bool:
+    """
+    Return True if a GGUF Jinja2 chat template likely appends an open ``<think>``
+    tag at the end of the generation prompt by default.
+    """
+    if not template:
+        return False
+    # Look at the add_generation_prompt tail of the template
+    tail = template[-700:]
+    if "<think>" in tail and "</think>" not in tail.split("<think>")[-1]:
+        return True
+    # LFM3 / Qwen3.5 / SmolLM3 check: enable_thinking defaults true and emits <think>
+    if "enable_thinking" in template and (
+        'default(true)' in template or 'enable_thinking = true' in template
+    ):
+        if '{{- "<think>" -}}' in tail or "{{- '<think>\\n' }}" in tail or "{{- '<think>' }}" in tail:
+            return True
+    return False
+
+
+class StreamingReasoningParser:
+    """
+    Incremental parser that separates streaming tokens into ``("thinking", text)``
+    and ``("content", text)`` events without leaking partial tag prefixes.
+    """
+
+    def __init__(self, *, initial_in_thinking: bool = False) -> None:
+        self.in_thinking = initial_in_thinking
+        self._buf = ""
+        self._at_start = initial_in_thinking
+
+    def feed(self, chunk: str) -> List[Tuple[str, str]]:
+        """Feed a streamed text chunk and return ``[(kind, text), ...]``."""
+        if not chunk:
+            return []
+        self._buf += chunk
+        if self._at_start:
+            # Some models emit a redundant <think> even when prompt opened it.
+            # Check for any think-open tag prefix (not just 12-char heuristic).
+            lead = self._buf.lstrip()
+            for tag in _THINK_OPEN_TAGS:
+                if lead.startswith(tag):
+                    self._buf = lead[len(tag) :]
+                    break
+            self._at_start = False
+
+        events: List[Tuple[str, str]] = []
+        while self._buf:
+            if self.in_thinking:
+                hit = self._find_first(self._buf, _THINK_CLOSE_TAGS)
+                if hit is not None:
+                    idx, tag = hit
+                    if idx > 0:
+                        events.append(("thinking", self._buf[:idx]))
+                    self._buf = self._buf[idx + len(tag) :]
+                    self.in_thinking = False
+                    self._at_start = False
+                    continue
+                safe_len = self._safe_flush_len(self._buf, _THINK_CLOSE_TAGS)
+                if safe_len > 0:
+                    events.append(("thinking", self._buf[:safe_len]))
+                    self._buf = self._buf[safe_len:]
+                break
+            else:
+                hit = self._find_first(self._buf, _THINK_OPEN_TAGS)
+                if hit is not None:
+                    idx, tag = hit
+                    if idx > 0:
+                        events.append(("content", self._buf[:idx]))
+                    self._buf = self._buf[idx + len(tag) :]
+                    self.in_thinking = True
+                    continue
+                safe_len = self._safe_flush_len(self._buf, _THINK_OPEN_TAGS)
+                if safe_len > 0:
+                    events.append(("content", self._buf[:safe_len]))
+                    self._buf = self._buf[safe_len:]
+                break
+        return events
+
+    def flush(self) -> List[Tuple[str, str]]:
+        """Flush any remaining buffered text at end-of-stream."""
+        if not self._buf:
+            return []
+        kind = "thinking" if self.in_thinking else "content"
+        text = self._buf
+        self._buf = ""
+        return [(kind, text)]
+
+    @staticmethod
+    def _find_first(text: str, tags: Tuple[str, ...]) -> Optional[Tuple[int, str]]:
+        best: Optional[Tuple[int, str]] = None
+        for tag in tags:
+            idx = text.find(tag)
+            if idx != -1 and (best is None or idx < best[0]):
+                best = (idx, tag)
+        return best
+
+    @staticmethod
+    def _safe_flush_len(text: str, tags: Tuple[str, ...]) -> int:
+        max_hold = 0
+        for tag in tags:
+            limit = min(len(text), len(tag) - 1)
+            for k in range(limit, 0, -1):
+                if text.endswith(tag[:k]):
+                    if k > max_hold:
+                        max_hold = k
+                    break
+        return max(0, len(text) - max_hold)
+
+
+# String-schema parameter names that should never be coerced
+_STRING_SCHEMA_PARAMS = {
+    "path", "content", "old_string", "new_string", "command", "query",
+    "expression", "pattern",
+}
+
+def _coerce_param_value(raw: str, *, is_string_param: bool = False) -> Any:
+    """Coerce XML/text parameter values to bool/int/float/JSON when appropriate.
+
+    If ``is_string_param`` is True (for known string-schema parameters like
+    path, content, old_string, new_string, command, query, expression, pattern),
+    the raw string is returned without coercion.
+    """
+    if is_string_param:
+        return raw
+    trimmed = raw.strip()
+    if trimmed == "true":
+        return True
+    if trimmed == "false":
+        return False
+    if trimmed == "null":
+        return None
+    if trimmed.startswith(("{", "[")):
+        try:
+            return json.loads(trimmed)
+        except Exception:
+            return raw
+    if re.fullmatch(r"-?\d+", trimmed):
+        try:
+            return int(trimmed)
+        except Exception:
+            return raw
+    if re.fullmatch(r"-?\d+\.\d+", trimmed):
+        try:
+            return float(trimmed)
+        except Exception:
+            return raw
+    return raw
+
+def _parse_gemma4_args(body: str) -> Dict[str, Any]:
+    """Parse Gemma 4 ``key:<|"|>val<|"|>,num:123`` argument syntax with quote awareness."""
+    args: Dict[str, Any] = {}
+    i = 0
+    n = len(body)
+
+    def _skip_ws_and_commas(idx: int) -> int:
+        while idx < n and body[idx] in " \t\r\n,":
+            idx += 1
+        return idx
+
+    def _parse_string(idx: int) -> tuple[str, int]:
+        """Parse a quoted string (double or single quotes) with escape handling."""
+        quote = body[idx]
+        idx += 1
+        start = idx
+        while idx < n:
+            if body[idx] == "\\" and idx + 1 < n:
+                idx += 2  # Skip escaped character
+            elif body[idx] == quote:
+                break
+            else:
+                idx += 1
+        return body[start:idx], idx + 1
+
+    def _parse_value(idx: int) -> tuple[Any, int]:
+        """Parse a value (string, object, array, or primitive)."""
+        idx = _skip_ws_and_commas(idx)
+        if idx >= n:
+            return None, idx
+
+        # Handle <|"|>...<|"|> quoted strings
+        if body.startswith('<|"|>', idx):
+            idx += 5
+            end = body.find('<|"|>', idx)
+            if end == -1:
+                val = body[idx:]
+                return val, n
+            val = body[idx:end]
+            return val, end + 5
+
+        # Handle JSON double-quoted strings
+        if body[idx] == '"':
+            val, idx = _parse_string(idx)
+            return val, idx
+        if body[idx] == "'":
+            val, idx = _parse_string(idx)
+            return val, idx
+
+        # Handle nested object
+        if body[idx] == "{":
+            depth = 0
+            start = idx
+            while idx < n:
+                if body[idx] == "{":
+                    depth += 1
+                elif body[idx] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        idx += 1
+                        break
+                elif body[idx] in '\"\'':
+                    # Skip quoted strings inside
+                    quote = body[idx]
+                    idx += 1
+                    while idx < n:
+                        if body[idx] == "\\" and idx + 1 < n:
+                            idx += 2
+                        elif body[idx] == quote:
+                            idx += 1
+                            break
+                        else:
+                            idx += 1
+                else:
+                    idx += 1
+            val = _parse_gemma4_args(body[start + 1 : idx - 1])
+            return val, idx
+
+        # Handle nested array
+        if body[idx] == "[":
+            depth = 0
+            start = idx
+            while idx < n:
+                if body[idx] == "[":
+                    depth += 1
+                elif body[idx] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        idx += 1
+                        break
+                elif body[idx] in '\"\'':
+                    quote = body[idx]
+                    idx += 1
+                    while idx < n:
+                        if body[idx] == "\\" and idx + 1 < n:
+                            idx += 2
+                        elif body[idx] == quote:
+                            idx += 1
+                            break
+                        else:
+                            idx += 1
+                else:
+                    idx += 1
+            raw_arr = body[start:idx].replace('<|"|>', '"')
+            try:
+                val = json.loads(raw_arr)
+            except Exception:
+                val = raw_arr
+            return val, idx
+
+        # Handle primitive (number, bool, identifier)
+        start = idx
+        while idx < n and body[idx] not in ",}":
+            idx += 1
+        raw = body[start:idx].strip()
+        # Check if this key is a string-schema parameter
+        is_str_param = key in _STRING_SCHEMA_PARAMS
+        val = _coerce_param_value(raw, is_string_param=is_str_param)
+        return val, idx
+
+    i = _skip_ws_and_commas(i)
+    while i < n:
+        # Parse key
+        colon = body.find(":", i)
+        if colon == -1:
+            break
+        key = body[i:colon].strip().strip('"').strip("'")
+        if key.startswith('<|"|>') and key.endswith('<|"|>'):
+            key = key[5:-5]
+        i = colon + 1
+
+        # Parse value
+        val, i = _parse_value(i)
+        if key:
+            args[key] = val
+        i = _skip_ws_and_commas(i)
+
+    return args
+
+
+def _normalize_call(
+    name: Any,
+    args: Any,
+    idx: int,
+    allowed_names: Optional[Collection[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(name, str):
+        return None
+    cleaned_name = name.strip()
+    if not cleaned_name:
+        return None
+    if allowed_names is not None and cleaned_name not in allowed_names:
+        return None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    return {"id": f"call_{idx}", "name": cleaned_name, "arguments": args}
+
+
+def parse_all_tool_calls(
+    text: str,
+    *,
+    allowed_names: Optional[Collection[str]] = None,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """
+    Extract tool calls in JSON, Qwen3.5/LFM3 XML, Gemma4, fenced, or python_tag format.
+
+    Returns ``(cleaned_text, calls)``.
+    """
+    calls: List[Dict[str, Any]] = []
+    cleaned = text
+
+    # 1. Qwen3.5 / LFM3 XML <tool_call><function=...><parameter=...>...</tool_call>
+    xml_matches = list(_QWEN_XML_CALL_RE.finditer(cleaned))
+    if xml_matches:
+        kept: List[re.Match[str]] = []
+        for m in xml_matches:
+            fn_name = m.group(1)
+            body = m.group(2)
+            args: Dict[str, Any] = {}
+            for pm in _QWEN_XML_PARAM_RE.finditer(body):
+                param_name = pm.group(1).strip()
+                is_str_param = param_name in _STRING_SCHEMA_PARAMS
+                args[param_name] = _coerce_param_value(pm.group(2), is_string_param=is_str_param)
+            norm = _normalize_call(fn_name, args, len(calls) + 1, allowed_names)
+            if norm is not None:
+                calls.append(norm)
+                kept.append(m)
+        for m in reversed(kept):
+            cleaned = cleaned[: m.start()] + cleaned[m.end() :]
+
+    # 2. Gemma 4 <|tool_call>call:NAME{...}<tool_call|>
+    g4_matches = list(_GEMMA4_CALL_RE.finditer(cleaned))
+    if g4_matches:
+        kept = []
+        for m in g4_matches:
+            fn_name = m.group(1)
+            args = _parse_gemma4_args(m.group(2))
+            norm = _normalize_call(fn_name, args, len(calls) + 1, allowed_names)
+            if norm is not None:
+                calls.append(norm)
+                kept.append(m)
+        for m in reversed(kept):
+            cleaned = cleaned[: m.start()] + cleaned[m.end() :]
+
+    # 3. JSON inside <tool_call>, fenced blocks, or <|python_tag|>
+    # Use json.JSONDecoder().raw_decode for balanced brace extraction instead of regex.
+    decoder = json.JSONDecoder()
+    for pattern in (_TOOL_CALL_JSON_RE, _FENCED_TOOL_RE, _PYTHON_TAG_RE):
+        matches = list(pattern.finditer(cleaned))
+        if not matches:
+            continue
+        kept = []
+        for m in matches:
+            json_text = m.group(1)
+            try:
+                # Use raw_decode to parse balanced JSON object, ignoring trailing text
+                parsed, _ = decoder.raw_decode(json_text)
+            except Exception:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            fn_name = parsed.get("name") or parsed.get("tool")
+            raw_args = parsed.get("arguments")
+            if raw_args is None and isinstance(parsed.get("params"), dict):
+                raw_args = parsed["params"]
+            norm = _normalize_call(fn_name, raw_args, len(calls) + 1, allowed_names)
+            if norm is not None:
+                calls.append(norm)
+                kept.append(m)
+        for m in reversed(kept):
+            cleaned = cleaned[: m.start()] + cleaned[m.end() :]
+
+    # 4. Bare JSON object fallback
+    if not calls:
+        stripped = cleaned.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                fn_name = parsed.get("name") or parsed.get("tool")
+                raw_args = parsed.get("arguments")
+                if raw_args is None and isinstance(parsed.get("params"), dict):
+                    raw_args = parsed["params"]
+                norm = _normalize_call(fn_name, raw_args, 1, allowed_names)
+                if norm is not None:
+                    calls.append(norm)
+                    cleaned = ""
+
+    return cleaned.strip(), calls
+
+
+class ToolLoopDetector:
+    """
+    Detects repetitive tool-call patterns to prevent infinite loops.
+
+    Tracks:
+    - Individual call signatures (name + args) with outcome hashes
+    - Round-level signatures (tuple of call_sigs in a round)
+    - Sliding window of recent (call_sig, outcome_hash) pairs
+
+    Detects:
+    - Consecutive repeats (period=1): A, A, A
+    - Alternating ping-pong cycles (period=2): A, B, A, B
+    - 3-step cycles (period=3): A, B, C, A, B, C
+    - Repeated identical (call_sig, outcome_hash) pairs in window
+
+    Two-stage response:
+    - Stage 1 (warning): append notice to tool result (3rd identical call/outcome or 2nd full cycle)
+    - Stage 2 (circuit-breaker): halt further tool rounds (5th identical call/outcome or 3rd unchanged cycle)
+    """
+
+    def __init__(
+        self,
+        *,
+        window_size: int = 10,
+        warning_call_threshold: int = 3,
+        circuit_breaker_call_threshold: int = 5,
+        warning_cycle_threshold: int = 2,
+        circuit_breaker_cycle_threshold: int = 3,
+    ) -> None:
+        self.window_size = window_size
+        self.warning_call_threshold = warning_call_threshold
+        self.circuit_breaker_call_threshold = circuit_breaker_call_threshold
+        self.warning_cycle_threshold = warning_cycle_threshold
+        self.circuit_breaker_cycle_threshold = circuit_breaker_cycle_threshold
+
+        # Sliding window of (call_sig, outcome_hash) pairs
+        self._history: List[Tuple[str, str]] = []
+        # Round-level signatures
+        self._round_sigs: List[Tuple[str, ...]] = []
+
+    def record_call(self, call_sig: str, outcome_hash: str) -> None:
+        """Record a tool call and its outcome."""
+        self._history.append((call_sig, outcome_hash))
+        if len(self._history) > self.window_size:
+            self._history.pop(0)
+
+    def record_round(self, call_sigs: Tuple[str, ...]) -> None:
+        """Record a round signature (tuple of call signatures)."""
+        self._round_sigs.append(call_sigs)
+        if len(self._round_sigs) > self.window_size:
+            self._round_sigs.pop(0)
+
+    def check_warning(self) -> Optional[str]:
+        """
+        Check if a warning notice should be appended.
+        Returns warning message or None.
+        """
+        # Check consecutive identical call+outcome
+        if len(self._history) >= self.warning_call_threshold:
+            recent = self._history[-self.warning_call_threshold:]
+            if all(h == recent[0] for h in recent):
+                call_sig, outcome_hash = recent[0]
+                return (
+                    f"[Loop warning: identical tool call '{call_sig}' with same outcome "
+                    f"repeated {self.warning_call_threshold} times. Try a different approach.]"
+                )
+
+        # Check alternating ping-pong cycle (period=2)
+        if len(self._round_sigs) >= 4:
+            # Check if last 2 rounds match the 2 rounds before them
+            if self._round_sigs[-2:] == self._round_sigs[-4:-2]:
+                if len(self._round_sigs) >= self.warning_cycle_threshold * 2:
+                    return (
+                        f"[Loop warning: detected alternating tool-call cycle of period 2 "
+                        f"({len(self._round_sigs[-2:])} rounds). Try a different approach.]"
+                    )
+
+        # Check 3-step cycle (period=3)
+        if len(self._round_sigs) >= 6:
+            if self._round_sigs[-3:] == self._round_sigs[-6:-3]:
+                if len(self._round_sigs) >= self.warning_cycle_threshold * 3:
+                    return (
+                        f"[Loop warning: detected 3-step tool-call cycle "
+                        f"({len(self._round_sigs[-3:])} rounds). Try a different approach.]"
+                    )
+
+        return None
+
+    def check_circuit_breaker(self) -> bool:
+        """
+        Check if tool loop should be halted (circuit breaker).
+        Returns True if loop should be broken.
+        """
+        # Check consecutive identical call+outcome
+        if len(self._history) >= self.circuit_breaker_call_threshold:
+            recent = self._history[-self.circuit_breaker_call_threshold:]
+            if all(h == recent[0] for h in recent):
+                return True
+
+        # Check full cycle repetition
+        if len(self._round_sigs) >= self.circuit_breaker_cycle_threshold * 2:
+            period = 2
+            if self._round_sigs[-period:] == self._round_sigs[-(period * 2):-period]:
+                return True
+
+        if len(self._round_sigs) >= self.circuit_breaker_cycle_threshold * 3:
+            period = 3
+            if self._round_sigs[-period:] == self._round_sigs[-(period * 2):-period]:
+                return True
+
+        return False

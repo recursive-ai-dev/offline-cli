@@ -1,0 +1,1082 @@
+"""OpenCode / Claude Code style full-screen offline TUI powered by Textual."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from rich.markup import escape
+from rich.text import Text
+from textual import events, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button,
+    Collapsible,
+    Footer,
+    Label,
+    ListItem,
+    ListView,
+    Markdown,
+    ProgressBar,
+    Static,
+    TextArea,
+)
+
+from .agent_runner import run_agent_turn
+from .agent_tools import (
+    FileChangeRecord,
+    build_agent_system_prompt,
+    get_git_branch,
+    revert_last_file_change,
+    tool_requires_explicit_approval,
+)
+from .chat import ChatSession
+from .info import extract_model_info, probe_gguf_kind
+from .models import ModelManager
+from .prompts import inject_attachments_into_message
+
+SLASH_COMMANDS: List[Tuple[str, str]] = [
+    ("/help", "Show commands and keyboard shortcuts"),
+    ("/model", "Switch GGUF model (or /model <name|num>)"),
+    ("/auto", "Toggle auto-accept for tool calls"),
+    ("/think", "Toggle visibility of model thinking blocks"),
+    ("/sidebar", "Toggle right info sidebar"),
+    ("/compact", "Summarize conversation to free context"),
+    ("/clear", "Clear conversation history"),
+    ("/undo", "Revert last agent file edit/write"),
+    ("/diff", "Show files modified in this session"),
+    ("/exit", "Exit clichat"),
+]
+
+
+class PromptSubmitRequested(Message):
+    """Emitted when the user presses Enter in the composer."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text
+
+
+class PromptTextArea(TextArea):
+    """Multi-line input box where Enter submits and Ctrl+J / Shift+Enter inserts a newline."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.prompt_history: List[str] = []
+        self.prompt_history_idx: int = -1
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key in ("ctrl+j", "shift+enter", "alt+enter"):
+            event.prevent_default()
+            event.stop()
+            self.insert("\n")
+            return
+        if event.key == "enter":
+            event.prevent_default()
+            event.stop()
+            text = self.text.strip()
+            if text:
+                if not self.prompt_history or self.prompt_history[-1] != text:
+                    self.prompt_history.append(text)
+                self.prompt_history_idx = -1
+                self.post_message(PromptSubmitRequested(self.text))
+            return
+        if event.key == "up" and self.cursor_location[0] == 0 and self.prompt_history:
+            event.prevent_default()
+            event.stop()
+            if self.prompt_history_idx == -1:
+                self.prompt_history_idx = len(self.prompt_history) - 1
+            elif self.prompt_history_idx > 0:
+                self.prompt_history_idx -= 1
+            self.load_text(self.prompt_history[self.prompt_history_idx])
+            return
+        if event.key == "down" and self.prompt_history_idx != -1:
+            line_count = len(self.text.splitlines()) or 1
+            if self.cursor_location[0] >= line_count - 1:
+                event.prevent_default()
+                event.stop()
+                if self.prompt_history_idx < len(self.prompt_history) - 1:
+                    self.prompt_history_idx += 1
+                    self.load_text(self.prompt_history[self.prompt_history_idx])
+                else:
+                    self.prompt_history_idx = -1
+                    self.load_text("")
+                return
+        await super()._on_key(event)
+
+
+class ModelSelectModal(ModalScreen[Optional[Path]]):
+    """Modal picker for selecting a local GGUF model."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+    ]
+
+    DEFAULT_CSS = """
+    ModelSelectModal {
+        align: center middle;
+        background: rgba(10, 12, 16, 0.78);
+    }
+    #model-modal-box {
+        width: 78%;
+        max-width: 96;
+        height: auto;
+        max-height: 80%;
+        background: #161b22;
+        border: round #3b82f6;
+        padding: 1 2;
+    }
+    #model-modal-title {
+        text-style: bold;
+        color: #e6edf3;
+        margin-bottom: 1;
+    }
+    #model-modal-list {
+        height: auto;
+        max-height: 20;
+        background: #0d1117;
+        border: solid #30363d;
+        margin-bottom: 1;
+    }
+    #model-modal-hint {
+        color: #8b949e;
+    }
+    """
+
+    def __init__(
+        self,
+        manager: ModelManager,
+        models: List[Path],
+        active_path: Optional[Path] = None,
+    ) -> None:
+        super().__init__()
+        self.manager = manager
+        self.models = models
+        self.active_path = active_path
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="model-modal-box"):
+            yield Label("Select Local GGUF Model", id="model-modal-title")
+            items: List[ListItem] = []
+            for idx, m in enumerate(self.models, 1):
+                size_gb = m.stat().st_size / (1024**3)
+                kind_info = probe_gguf_kind(m)
+                kind = kind_info.get("model_kind", "text")
+                badge = ""
+                if kind == "image":
+                    badge = f" [image: {kind_info.get('image_arch') or 'sd'}]"
+                elif kind == "audio":
+                    badge = " [audio]"
+                active = " (active)" if self.active_path and m.resolve() == self.active_path.resolve() else ""
+                label = f"{idx}. {self.manager.display_name(m)} ({size_gb:.1f} GB){badge}{active}"
+                items.append(ListItem(Label(label)))
+            yield ListView(*items, id="model-modal-list")
+            yield Label("Enter: load model   Esc: cancel", id="model-modal-hint")
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        lv = self.query_one("#model-modal-list", ListView)
+        idx = lv.index
+        if idx is not None and 0 <= idx < len(self.models):
+            self.dismiss(self.models[idx])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class UserMessageCard(Vertical):
+    """Renders a user prompt card in the transcript."""
+
+    DEFAULT_CSS = """
+    UserMessageCard {
+        background: #161b22;
+        border-left: thick #3b82f6;
+        padding: 0 1;
+        margin: 1 0 0 0;
+        height: auto;
+    }
+    UserMessageCard .msg-role {
+        color: #60a5fa;
+        text-style: bold;
+    }
+    UserMessageCard .msg-body {
+        color: #e6edf3;
+    }
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self._text = text
+
+    def compose(self) -> ComposeResult:
+        yield Static("You", classes="msg-role")
+        yield Static(Text(self._text), classes="msg-body")
+
+
+class ToolCallCard(Collapsible):
+    """Collapsible card showing a single tool invocation and its output/diff."""
+
+    DEFAULT_CSS = """
+    ToolCallCard {
+        background: #0d1117;
+        border: round #30363d;
+        margin: 0 0 0 2;
+        padding: 0 1;
+        height: auto;
+    }
+    ToolCallCard > Contents {
+        padding: 0 1;
+    }
+    """
+
+    def __init__(self, summary: str, preview: str = "") -> None:
+        super().__init__(title=f"● {summary}  [running]", collapsed=True)
+        self._summary = summary
+        self._preview = preview
+        self._body_widget: Optional[Static] = None
+
+    def compose(self) -> ComposeResult:
+        initial = self._preview or "Running..."
+        self._body_widget = Static(Text(initial))
+        yield self._body_widget
+
+    def set_result(self, approved: bool, output: str) -> None:
+        status = "done" if approved else "denied"
+        if output.startswith("Tool error:"):
+            status = "error"
+        self.title = f"● {self._summary}  [{status}]"
+        if self._body_widget is not None:
+            self._body_widget.update(Text(output[:4000]))
+
+
+class AssistantTurnCard(Vertical):
+    """Renders a streaming assistant turn: optional collapsible thinking + Markdown body."""
+
+    DEFAULT_CSS = """
+    AssistantTurnCard {
+        padding: 0 1;
+        margin: 1 0 0 0;
+        border-left: thick #10b981;
+        height: auto;
+    }
+    AssistantTurnCard .turn-header {
+        color: #34d399;
+        text-style: bold;
+    }
+    AssistantTurnCard .think-box {
+        background: #0d1117;
+        border: solid #30363d;
+        margin: 0 0 1 0;
+        height: auto;
+    }
+    """
+
+    def __init__(self, model_label: str, *, show_thinking: bool = True) -> None:
+        super().__init__()
+        self._model_label = model_label
+        self._show_thinking = show_thinking
+        self._thinking_buf: List[str] = []
+        self._content_buf: List[str] = []
+        self._think_collapsible: Optional[Collapsible] = None
+        self._think_text: Optional[Static] = None
+        self._md_widget: Optional[Markdown] = None
+        self._md_stream: Any = None
+        self._t_start = time.perf_counter()
+
+        # Serialized markdown drain loop (H2)
+        self._pending_md_chunks: List[str] = []
+        self._stream_closing = False
+        self._drain_task: Optional[asyncio.Task] = None
+
+    def compose(self) -> ComposeResult:
+        yield Static(f"Assistant · {self._model_label}", classes="turn-header")
+        self._think_text = Static(Text(""))
+        self._think_collapsible = Collapsible(
+            self._think_text,
+            title="Thinking...",
+            collapsed=True,
+            classes="think-box",
+        )
+        self._think_collapsible.display = False
+        yield self._think_collapsible
+        self._md_widget = Markdown("")
+        yield self._md_widget
+
+    def append_thinking(self, delta: str) -> None:
+        self._thinking_buf.append(delta)
+        if self._think_collapsible is not None and self._show_thinking:
+            self._think_collapsible.display = True
+        if self._think_text is not None:
+            full = "".join(self._thinking_buf)
+            if len(full) > 6000:
+                full = "...\n" + full[-6000:]
+            self._think_text.update(Text(full))
+
+    def append_content(self, delta: str) -> None:
+        self._content_buf.append(delta)
+        if self._md_widget is not None:
+            if self._md_stream is None:
+                self._md_stream = Markdown.get_stream(self._md_widget)
+            # Queue delta for serialized drain loop
+            self._pending_md_chunks.append(delta)
+            if self._drain_task is None or self._drain_task.done():
+                self._drain_task = asyncio.create_task(self._drain_md_loop())
+
+    async def _drain_md_loop(self) -> None:
+        """Serialized async drain loop for markdown chunks."""
+        try:
+            while True:
+                # Wait for chunks or stream closing
+                while self._pending_md_chunks and not self._stream_closing:
+                    # Coalesce all pending chunks
+                    chunk = "".join(self._pending_md_chunks)
+                    self._pending_md_chunks.clear()
+                    if self._md_stream is not None and self.is_mounted:
+                        await self._md_stream.write(chunk)
+                        # Scroll only if transcript was already near bottom
+                        transcript = self.app.query_one("#transcript", VerticalScroll)
+                        # Check if user is scrolled to bottom (scroll_y near max)
+                        if transcript.scroll_y >= transcript.max_scroll_y - 5:
+                            transcript.scroll_end(animate=False)
+
+                if self._stream_closing:
+                    # Drain any remaining chunks before stopping
+                    if self._pending_md_chunks:
+                        chunk = "".join(self._pending_md_chunks)
+                        self._pending_md_chunks.clear()
+                        if self._md_stream is not None and self.is_mounted:
+                            await self._md_stream.write(chunk)
+                    break
+
+                # Wait for more chunks or closing signal
+                await asyncio.sleep(0.01)
+
+            # Stop the stream after all chunks drained
+            if self._md_stream is not None and self.is_mounted:
+                await self._md_stream.stop()
+                self._md_stream = None
+        except Exception:
+            # Ensure stream is cleaned up on error
+            if self._md_stream is not None:
+                try:
+                    await self._md_stream.stop()
+                except Exception:
+                    pass
+                self._md_stream = None
+
+    def finalize(self, *, cancelled: bool = False, stats: Optional[Dict[str, Any]] = None) -> None:
+        elapsed = time.perf_counter() - self._t_start
+        if self._think_collapsible is not None and self._thinking_buf:
+            self._think_collapsible.title = f"Thought ({elapsed:.1f}s)"
+            self._think_collapsible.display = self._show_thinking
+
+        # Signal drain loop to finish and stop stream
+        self._stream_closing = True
+        # If no drain task running, stop directly
+        if self._md_stream is not None and (self._drain_task is None or self._drain_task.done()):
+            # Schedule stop on event loop
+            self.app.call_later(self._stop_stream_direct)
+        elif self._md_widget is not None and not self._content_buf:
+            msg = "*[Cancelled]*" if cancelled else "*[No response]*"
+            self._md_widget.update(msg)
+
+    async def _stop_stream_direct(self) -> None:
+        """Direct stream stop when no drain loop is running."""
+        if self._md_stream is not None:
+            await self._md_stream.stop()
+            self._md_stream = None
+
+
+class ClichatTUI(App[None]):
+    """Full-screen OpenCode-style offline coding agent TUI."""
+
+    TITLE = "clichat"
+    CSS = """
+    Screen {
+        background: #0d1117;
+        color: #e6edf3;
+    }
+    #header-bar {
+        height: 1;
+        background: #161b22;
+        color: #e6edf3;
+        padding: 0 2;
+        border-bottom: solid #30363d;
+    }
+    #workspace-row {
+        height: 1fr;
+    }
+    #main-pane {
+        width: 1fr;
+        height: 1fr;
+    }
+    #transcript {
+        height: 1fr;
+        padding: 0 2;
+        scrollbar-size: 1 1;
+    }
+    #welcome-box {
+        background: #161b22;
+        border: round #30363d;
+        padding: 1 2;
+        margin: 1 0;
+        height: auto;
+    }
+    #permission-bar {
+        display: none;
+        background: #1c2128;
+        border: round #f59e0b;
+        padding: 1 2;
+        margin: 0 2 1 2;
+        height: auto;
+        max-height: 16;
+    }
+    #permission-title {
+        color: #fbbf24;
+        text-style: bold;
+    }
+    #permission-preview {
+        max-height: 8;
+        background: #0d1117;
+        border: solid #30363d;
+        padding: 0 1;
+        margin: 1 0;
+        color: #c9d1d9;
+    }
+    #permission-buttons {
+        height: auto;
+    }
+    #permission-buttons Button {
+        margin-right: 1;
+    }
+    #composer-wrap {
+        height: auto;
+        padding: 0 2 1 2;
+    }
+    #composer {
+        height: 4;
+        min-height: 3;
+        max-height: 10;
+        background: #161b22;
+        border: round #30363d;
+    }
+    #composer:focus {
+        border: round #3b82f6;
+    }
+    #sidebar {
+        width: 34;
+        background: #161b22;
+        border-left: solid #30363d;
+        padding: 1 2;
+        height: 1fr;
+    }
+    .side-title {
+        color: #8b949e;
+        text-style: bold;
+        margin-top: 1;
+    }
+    .side-val {
+        color: #e6edf3;
+    }
+    #ctx-bar {
+        margin: 0 0 1 0;
+    }
+    """
+
+    BINDINGS = [
+        Binding("ctrl+m", "choose_model", "Models", show=True),
+        Binding("ctrl+b", "toggle_sidebar", "Sidebar", show=True),
+        Binding("ctrl+a", "toggle_auto", "Auto-accept", show=True),
+        Binding("ctrl+t", "toggle_thinking", "Thinking", show=True),
+        Binding("ctrl+c", "cancel_or_quit", "Stop/Quit", show=True),
+    ]
+
+    def __init__(
+        self,
+        *,
+        manager: ModelManager,
+        workspace_root: Path,
+        session_factory: Callable[[Path], ChatSession],
+        initial_model: Optional[Path] = None,
+        auto_approve: bool = False,
+        show_thinking: bool = True,
+    ) -> None:
+        super().__init__()
+        self.manager = manager
+        self.workspace_root = workspace_root.expanduser().resolve()
+        self.session_factory = session_factory
+        self.initial_model = initial_model
+        self.auto_approve = auto_approve
+        self.show_thinking = show_thinking
+
+        self.session: Optional[ChatSession] = None
+        self.active_model_path: Optional[Path] = None
+        self.active_model_info: Optional[Dict[str, Any]] = None
+        self.undo_stack: List[FileChangeRecord] = []
+
+        self._busy = False
+        self._cancel_event: Optional[threading.Event] = None
+        self._pending_approval_event: Optional[threading.Event] = None
+        self._pending_approval_result: bool = False
+        self._current_turn_card: Optional[AssistantTurnCard] = None
+        self._current_tool_card: Optional[ToolCallCard] = None
+        self._last_ctrl_c: float = 0.0
+
+        # Thread-safety locks and state flags (H2)
+        self._state_lock = threading.Lock()
+        self._session_lock = threading.RLock()
+        self._loading_model = False
+        self._unmounting = False
+
+    def compose(self) -> ComposeResult:
+        yield Static("clichat · offline coding agent", id="header-bar")
+        with Horizontal(id="workspace-row"):
+            with Vertical(id="main-pane"):
+                with VerticalScroll(id="transcript"):
+                    yield Static(self._welcome_markup(), id="welcome-box")
+                with Vertical(id="permission-bar"):
+                    yield Static("Permission Required", id="permission-title")
+                    yield VerticalScroll(Static("", id="permission-preview-text"), id="permission-preview")
+                    with Horizontal(id="permission-buttons"):
+                        yield Button("Allow once (y)", id="btn-allow", variant="success")
+                        yield Button("Auto-accept session (a)", id="btn-auto", variant="warning")
+                        yield Button("Deny (n)", id="btn-deny", variant="error")
+                with Vertical(id="composer-wrap"):
+                    yield PromptTextArea(id="composer")
+            with VerticalScroll(id="sidebar"):
+                yield Static("MODEL", classes="side-title")
+                yield Static("Loading...", id="side-model", classes="side-val")
+                yield Static("CONTEXT", classes="side-title")
+                yield Static("0 / 0 tokens", id="side-ctx-label", classes="side-val")
+                yield ProgressBar(total=100, show_eta=False, show_percentage=False, id="ctx-bar")
+                yield Static("WORKSPACE", classes="side-title")
+                yield Static(str(self.workspace_root), id="side-cwd", classes="side-val")
+                yield Static("AGENT", classes="side-title")
+                yield Static("", id="side-agent", classes="side-val")
+                yield Static("MODIFIED FILES", classes="side-title")
+                yield Static("None yet", id="side-files", classes="side-val")
+        yield Footer()
+
+    def _welcome_markup(self) -> str:
+        branch = get_git_branch(self.workspace_root)
+        branch_txt = f"  ·  branch: [cyan]{escape(branch)}[/cyan]" if branch else ""
+        return (
+            f"[bold]clichat[/bold] [dim](100% offline · no network · no loopback)[/dim]\n"
+            f"Workspace: [green]{escape(str(self.workspace_root))}[/green]{branch_txt}\n"
+            f"Tips: [cyan]@path/to/file[/cyan] attaches files · [cyan]/help[/cyan] lists commands · "
+            f"[cyan]Ctrl+M[/cyan] switches models"
+        )
+
+    def on_mount(self) -> None:
+        self.query_one("#composer", PromptTextArea).focus()
+        self._refresh_sidebar()
+        if self.initial_model is not None:
+            self._load_model_async(self.initial_model)
+        else:
+            models = [
+                m for m in self.manager.list_models()
+                if probe_gguf_kind(m).get("model_kind") == "text"
+            ]
+            if not models:
+                self._post_system_note(
+                    f"No text GGUF models found in {self.manager.model_dir}. Press Ctrl+M to inspect."
+                )
+            elif len(models) == 1:
+                self._load_model_async(models[0])
+            else:
+                self.action_choose_model()
+
+    def _safe_call_from_thread(self, fn: Callable[..., None], *args: Any) -> None:
+        """Safely call a UI function from a worker thread, checking mount state."""
+        with self._state_lock:
+            if self._unmounting or not self.is_running:
+                return
+        try:
+            self.call_from_thread(fn, *args)
+        except RuntimeError:
+            # App is shutting down; ignore
+            pass
+
+    def on_unmount(self) -> None:
+        # Signal shutdown state first
+        with self._state_lock:
+            self._unmounting = True
+            # Wake up any waiting approval or cancel events
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            if self._pending_approval_event is not None:
+                self._pending_approval_result = False
+                self._pending_approval_event.set()
+
+        # Close session safely under lock
+        with self._session_lock:
+            if self.session is not None:
+                try:
+                    self.session.close()
+                finally:
+                    self.session = None
+
+    def _post_system_note(self, text: str) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        card = Static(Text(text, style="italic #8b949e"))
+        transcript.mount(card)
+        transcript.scroll_end(animate=False)
+
+    def _refresh_header_and_sidebar(self) -> None:
+        branch = get_git_branch(self.workspace_root)
+        branch_part = f" ({branch})" if branch else ""
+        model_name = self.active_model_path.name if self.active_model_path else "no model"
+        speed_part = ""
+        if self.session and self.session.last_stats:
+            tps = self.session.last_stats.get("tokens_per_sec", 0.0)
+            speed_part = f" · {tps:.1f} tok/s"
+        self.query_one("#header-bar", Static).update(
+            f"clichat · {self.workspace_root.name}{branch_part} · {model_name}{speed_part}"
+        )
+        self._refresh_sidebar()
+
+    def _refresh_sidebar(self) -> None:
+        if self.active_model_path and self.session:
+            arch = (self.active_model_info or {}).get("architecture") or "?"
+            quant = (self.active_model_info or {}).get("quantization") or "?"
+            tps_line = ""
+            if self.session.last_stats:
+                tps_line = f"\nSpeed: {self.session.last_stats.get('tokens_per_sec', 0.0):.1f} tok/s"
+            self.query_one("#side-model", Static).update(
+                f"{self.active_model_path.name}\n{arch} · {quant} · KV {self.session.kv_type}{tps_line}"
+            )
+            try:
+                tok_info = self.session.count_tokens()
+                used = tok_info.get("used", 0)
+                total = tok_info.get("ctx_size", self.session.ctx_size) or 1
+                pct = min(100, int((used / total) * 100))
+                self.query_one("#side-ctx-label", Static).update(f"{used:,} / {total:,} ({pct}%)")
+                bar = self.query_one("#ctx-bar", ProgressBar)
+                bar.total = total
+                bar.progress = min(used, total)
+            except Exception:
+                pass
+        else:
+            self.query_one("#side-model", Static).update("No model loaded\nPress Ctrl+M")
+
+        auto_txt = "ON" if self.auto_approve else "OFF"
+        think_txt = "ON" if self.show_thinking else "OFF"
+        self.query_one("#side-agent", Static).update(
+            f"Auto-accept: {auto_txt}\nThinking: {think_txt}\nUndoable edits: {len(self.undo_stack)}"
+        )
+
+        if self.undo_stack:
+            seen: List[str] = []
+            for rec in self.undo_stack:
+                if rec.rel_path not in seen:
+                    seen.append(rec.rel_path)
+            self.query_one("#side-files", Static).update("\n".join(f"• {p}" for p in seen[-10:]))
+        else:
+            self.query_one("#side-files", Static).update("None yet")
+
+    @work(thread=True)
+    def _load_model_async(self, model_path: Path) -> None:
+        with self._state_lock:
+            if self._unmounting:
+                return
+            self._loading_model = True
+
+        new_session = None
+        info = None
+        try:
+            self._safe_call_from_thread(self._post_system_note, f"Loading {model_path.name}...")
+            new_session = self.session_factory(model_path)
+            new_session.set_system_prompt(build_agent_system_prompt(self.workspace_root))
+            info = extract_model_info(
+                getattr(new_session, "llm", None),
+                model_path,
+                target_ctx=getattr(new_session, "ctx_size", 4096),
+                kv_type=getattr(new_session, "kv_type", "f16"),
+            )
+        except Exception as exc:
+            self._safe_call_from_thread(
+                self._post_system_note,
+                f"Failed to load {model_path.name}: {exc}",
+            )
+            if new_session is not None:
+                new_session.close()
+        finally:
+            with self._state_lock:
+                self._loading_model = False
+
+        if info is None:
+            return  # Failed to load
+
+        if self._unmounting:
+            if new_session is not None:
+                new_session.close()
+            return
+
+        old = self.session
+        if old is not None:
+            try:
+                # Preserve conversation history when hot-swapping models
+                new_session.messages = [
+                    m for m in old.messages if m.get("role") != "system"
+                ]
+                new_session._ensure_system_message()
+            except Exception:
+                pass
+            old.close()
+
+        with self._session_lock:
+            if self._unmounting:
+                new_session.close()
+                return
+            self.session = new_session
+            self.active_model_path = model_path
+            self.active_model_info = info
+
+        self._safe_call_from_thread(self._on_model_loaded, model_path)
+
+    def _on_model_loaded(self, model_path: Path) -> None:
+        self._post_system_note(f"Ready: {model_path.name} (ctx={self.session.ctx_size if self.session else '?'})")
+        self._refresh_header_and_sidebar()
+
+    def action_choose_model(self) -> None:
+        if self._busy or self._loading_model:
+            self._post_system_note("Wait for current generation to finish before switching models.")
+            return
+        models = self.manager.list_models()
+        if not models:
+            self._post_system_note(f"No GGUF models found in {self.manager.model_dir}")
+            return
+        modal = ModelSelectModal(self.manager, models, self.active_model_path)
+        self.push_screen(modal, callback=self._on_modal_model_chosen)
+
+    def _on_modal_model_chosen(self, chosen: Optional[Path]) -> None:
+        if chosen is None:
+            return
+        kind = probe_gguf_kind(chosen).get("model_kind")
+        if kind != "text":
+            self._post_system_note(f"{chosen.name} is a {kind} model; select a text LLM GGUF.")
+            return
+        self._load_model_async(chosen)
+
+    def action_toggle_sidebar(self) -> None:
+        sb = self.query_one("#sidebar")
+        sb.display = not sb.display
+
+    def action_toggle_auto(self) -> None:
+        self.auto_approve = not self.auto_approve
+        self._refresh_sidebar()
+        self._post_system_note(f"Auto-accept tools: {'ON' if self.auto_approve else 'OFF'}")
+
+    def action_toggle_thinking(self) -> None:
+        self.show_thinking = not self.show_thinking
+        for card in self.query("AssistantTurnCard"):
+            card._show_thinking = self.show_thinking
+            if card._think_collapsible is not None and card._thinking_buf:
+                card._think_collapsible.display = self.show_thinking
+        self._refresh_sidebar()
+
+    def action_cancel_or_quit(self) -> None:
+        with self._state_lock:
+            if self._busy and self._cancel_event is not None:
+                self._cancel_event.set()
+                if self._pending_approval_event is not None:
+                    self._pending_approval_result = False
+                    self._pending_approval_event.set()
+                self._post_system_note("Stopping generation...")
+                return
+        now = time.monotonic()
+        if now - self._last_ctrl_c < 1.5:
+            self.exit()
+        else:
+            self._last_ctrl_c = now
+            self._post_system_note("Press Ctrl+C again to exit (or type /exit).")
+
+    def on_prompt_submit_requested(self, event: PromptSubmitRequested) -> None:
+        raw = event.text.strip()
+        if not raw:
+            return
+        composer = self.query_one("#composer", PromptTextArea)
+        composer.load_text("")
+
+        if raw.startswith("/") and not raw.startswith("//"):
+            self._handle_slash_command(raw)
+            return
+
+        if raw.startswith("//"):
+            raw = raw[1:]
+
+        if self._busy:
+            self._post_system_note("Agent is currently running; press Ctrl+C to stop it first.")
+            return
+        if self.session is None:
+            self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model.")
+            return
+
+        display_text = raw
+        try:
+            expanded_text, attached_files = inject_attachments_into_message(raw, base_dir=self.workspace_root)
+        except Exception as exc:
+            self._post_system_note(f"File attachment error: {exc}")
+            return
+
+        transcript = self.query_one("#transcript", VerticalScroll)
+        transcript.mount(UserMessageCard(display_text))
+        if attached_files:
+            names = ", ".join(str(item.get("label") or "") for item in attached_files)
+            self._post_system_note(f"Attached: {names}")
+
+        model_label = self.active_model_path.name if self.active_model_path else "model"
+        turn_card = AssistantTurnCard(model_label, show_thinking=self.show_thinking)
+        self._current_turn_card = turn_card
+        transcript.mount(turn_card)
+        transcript.scroll_end(animate=False)
+
+        self._busy = True
+        self._cancel_event = threading.Event()
+        self._run_turn_worker(expanded_text, turn_card, self._cancel_event)
+
+    def _handle_slash_command(self, raw: str) -> None:
+        parts = raw.split(maxsplit=1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("/exit", "/quit", "/q"):
+            self.exit()
+            return
+        if cmd == "/help":
+            lines = ["Commands:"] + [f"  {c:<10} {desc}" for c, desc in SLASH_COMMANDS]
+            self._post_system_note("\n".join(lines))
+            return
+        if cmd == "/model":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            if not arg:
+                self.action_choose_model()
+                return
+            try:
+                target = self.manager.resolve_model(arg)
+            except Exception as exc:
+                self._post_system_note(f"Model error: {exc}")
+                return
+            self._load_model_async(target)
+            return
+        if cmd == "/auto":
+            self.action_toggle_auto()
+            return
+        if cmd == "/think":
+            self.action_toggle_thinking()
+            return
+        if cmd == "/sidebar":
+            self.action_toggle_sidebar()
+            return
+        if cmd == "/clear":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            if self.session:
+                self.session.clear_history()
+            for child in list(self.query_one("#transcript", VerticalScroll).children):
+                if child.id != "welcome-box":
+                    child.remove()
+            self._refresh_header_and_sidebar()
+            self._post_system_note("Conversation cleared.")
+            return
+        if cmd == "/compact":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            if self.session:
+                self._busy = True
+                self._cancel_event = threading.Event()
+
+                @work(thread=True)
+                def _compact_worker() -> None:
+                    try:
+                        res = self.session.compact_history()
+                        if res is not None:
+                            msg = f"Compacted: {res.get('tokens_before')} -> {res.get('tokens_after')} tokens."
+                        else:
+                            msg = "Not enough conversation history to compact."
+                    except Exception as exc:
+                        msg = f"Compact failed: {exc}"
+                    self._safe_call_from_thread(self._post_system_note, msg)
+                    self._safe_call_from_thread(self._refresh_header_and_sidebar)
+
+                _compact_worker()
+            return
+        if cmd == "/undo":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            with self._state_lock:
+                msg = revert_last_file_change(self.undo_stack)
+            self._post_system_note(msg or "Nothing to undo.")
+            self._refresh_sidebar()
+            return
+        if cmd == "/diff":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            with self._state_lock:
+                if not self.undo_stack:
+                    self._post_system_note("No files modified in this session yet.")
+                    return
+                diffs = "\n\n".join(rec.diff_text or rec.rel_path for rec in self.undo_stack[-5:])
+            self._post_system_note(diffs)
+            return
+        self._post_system_note(f"Unknown command: {cmd} (type /help)")
+
+    @work(thread=True)
+    def _run_turn_worker(
+        self,
+        prompt_text: str,
+        turn_card: AssistantTurnCard,
+        cancel_event: threading.Event,
+    ) -> None:
+        assert self.session is not None
+
+        def _approval_fn(name: str, args: Dict[str, Any], summary: str, preview: str) -> bool:
+            if self.auto_approve and not tool_requires_explicit_approval(name, args):
+                return True
+            if cancel_event.is_set():
+                return False
+
+            # Register approval event atomically under lock, abort if cancelled/unmounting
+            ev = threading.Event()
+            with self._state_lock:
+                if cancel_event.is_set() or self._unmounting:
+                    return False
+                self._pending_approval_event = ev
+                self._pending_approval_result = False
+
+            # Use bounded wait with periodic cancellation/unmount checks
+            self._safe_call_from_thread(self._show_permission_prompt, summary, preview)
+            while not ev.wait(timeout=0.1):
+                if cancel_event.is_set() or self._unmounting:
+                    with self._state_lock:
+                        self._pending_approval_event = None
+                    return False
+
+            with self._state_lock:
+                self._pending_approval_event = None
+            return self._pending_approval_result
+
+        def _on_thinking(delta: str) -> None:
+            self.call_from_thread(self._append_thinking_ui, turn_card, delta)
+
+        def _on_content(delta: str) -> None:
+            self.call_from_thread(self._append_content_ui, turn_card, delta)
+
+        def _on_tool_start(name: str, args: Dict[str, Any], summary: str, preview: str) -> None:
+            self.call_from_thread(self._mount_tool_card, summary, preview)
+
+        def _on_tool_end(name: str, approved: bool, output: str) -> None:
+            self.call_from_thread(self._finish_tool_card, approved, output)
+
+        result: Dict[str, Any] = {"cancelled": False}
+        error_msg: Optional[str] = None
+        try:
+            result = run_agent_turn(
+                self.session,
+                prompt_text,
+                workspace_root=self.workspace_root,
+                approval_fn=_approval_fn,
+                on_thinking_delta=_on_thinking,
+                on_content_delta=_on_content,
+                on_tool_start=_on_tool_start,
+                on_tool_end=_on_tool_end,
+                undo_stack=self.undo_stack,
+                cancel_event=cancel_event,
+            )
+        except Exception as exc:
+            error_msg = str(exc)
+
+        self.call_from_thread(
+            self._on_turn_finished,
+            turn_card,
+            bool(result.get("cancelled")),
+            error_msg,
+        )
+
+    def _append_thinking_ui(self, turn_card: AssistantTurnCard, delta: str) -> None:
+        turn_card.append_thinking(delta)
+        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+
+    def _append_content_ui(self, turn_card: AssistantTurnCard, delta: str) -> None:
+        turn_card.append_content(delta)
+        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+
+    def _mount_tool_card(self, summary: str, preview: str) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        card = ToolCallCard(summary, preview)
+        self._current_tool_card = card
+        transcript.mount(card)
+        transcript.scroll_end(animate=False)
+
+    def _finish_tool_card(self, approved: bool, output: str) -> None:
+        if self._current_tool_card is not None:
+            self._current_tool_card.set_result(approved, output)
+            self._current_tool_card = None
+        self._refresh_sidebar()
+
+    def _show_permission_prompt(self, summary: str, preview: str) -> None:
+        bar = self.query_one("#permission-bar")
+        self.query_one("#permission-title", Static).update(f"Allow tool: {summary}?")
+        self.query_one("#permission-preview-text", Static).update(Text(preview or "(no diff preview)"))
+        bar.display = True
+        self.query_one("#btn-allow", Button).focus()
+
+    def _resolve_permission(self, allowed: bool, *, auto_all: bool = False) -> None:
+        if auto_all:
+            self.auto_approve = True
+        self.query_one("#permission-bar").display = False
+        self._pending_approval_result = allowed
+        if self._pending_approval_event is not None:
+            self._pending_approval_event.set()
+        self.query_one("#composer", PromptTextArea).focus()
+        self._refresh_sidebar()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "btn-allow":
+            self._resolve_permission(True)
+        elif bid == "btn-auto":
+            self._resolve_permission(True, auto_all=True)
+        elif bid == "btn-deny":
+            self._resolve_permission(False)
+
+    def on_key(self, event: events.Key) -> None:
+        if self.query_one("#permission-bar").display:
+            if event.key == "y":
+                event.prevent_default()
+                self._resolve_permission(True)
+            elif event.key == "a":
+                event.prevent_default()
+                self._resolve_permission(True, auto_all=True)
+            elif event.key in ("n", "escape"):
+                event.prevent_default()
+                self._resolve_permission(False)
+
+    def _on_turn_finished(
+        self,
+        turn_card: AssistantTurnCard,
+        cancelled: bool,
+        error_msg: Optional[str],
+    ) -> None:
+        self._busy = False
+        self._cancel_event = None
+        stats = self.session.last_stats if self.session else None
+        turn_card.finalize(cancelled=cancelled, stats=stats)
+        if error_msg:
+            self._post_system_note(f"Error: {error_msg}")
+        self._refresh_header_and_sidebar()
+        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        self.query_one("#composer", PromptTextArea).focus()

@@ -299,15 +299,36 @@ def parse_prompt_card(file_path: Path) -> Dict[str, Any]:
     }
 
 
-def parse_file_reference(spec: str) -> Tuple[Path, Optional[int], Optional[int]]:
-    """Parse ``path[:start[-end]]`` into (Path, start_line, end_line)."""
+def parse_file_reference(
+    spec: str, *, base_dir: Optional[Path] = None
+) -> Tuple[Path, Optional[int], Optional[int]]:
+    """Parse ``path[:start[-end]]`` into (Path, start_line, end_line).
+
+    If ``base_dir`` is provided, relative paths are resolved against it instead of CWD.
+    """
+    import stat
+
     cleaned = spec.strip()
     if not cleaned:
         raise ValueError("Attachment path cannot be empty")
 
-    direct = Path(cleaned).expanduser()
-    if direct.exists():
-        return direct, None, None
+    # Reject NUL bytes
+    if "\x00" in cleaned:
+        raise ValueError("Attachment path contains null byte")
+
+    # Resolve relative to base_dir if provided
+    if base_dir is not None:
+        candidate = (base_dir / cleaned).expanduser()
+    else:
+        candidate = Path(cleaned).expanduser()
+
+    if candidate.exists():
+        if not stat.S_ISREG(candidate.stat().st_mode):
+            raise PermissionError(f"Attachment path is not a regular file: {spec}")
+        # Check size limit (4 MiB)
+        if candidate.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError(f"Attachment exceeds 4 MiB size limit: {spec}")
+        return candidate, None, None
 
     range_match = _LINE_RANGE_RE.match(cleaned)
     if range_match:
@@ -316,18 +337,26 @@ def parse_file_reference(spec: str) -> Tuple[Path, Optional[int], Optional[int]]
         end_line = int(range_match.group(3)) if range_match.group(3) else start_line
         if start_line <= 0 or end_line < start_line:
             raise ValueError(f"Invalid line range in '{spec}'")
-        return Path(path_part).expanduser(), start_line, end_line
+        if base_dir is not None:
+            path_obj = (base_dir / path_part).expanduser()
+        else:
+            path_obj = Path(path_part).expanduser()
+        if not stat.S_ISREG(path_obj.stat().st_mode):
+            raise PermissionError(f"Attachment path is not a regular file: {spec}")
+        if path_obj.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError(f"Attachment exceeds 4 MiB size limit: {spec}")
+        return path_obj, start_line, end_line
 
-    return direct, None, None
+    return candidate, None, None
 
 
-def read_attachment(spec: str) -> Dict[str, Any]:
+def read_attachment(
+    spec: str, *, base_dir: Optional[Path] = None
+) -> Dict[str, Any]:
     """Read a local file or line-range snippet for injection into a chat message."""
-    file_path, start_line, end_line = parse_file_reference(spec)
+    file_path, start_line, end_line = parse_file_reference(spec, base_dir=base_dir)
     if not file_path.exists():
         raise FileNotFoundError(f"Attached file not found: {spec}")
-    if not file_path.is_file():
-        raise IsADirectoryError(f"Attachment path is not a file: {spec}")
 
     text = file_path.read_text(encoding="utf-8")
     all_lines = text.splitlines()
@@ -359,7 +388,9 @@ def _looks_like_explicit_path(token: str) -> bool:
     return token.startswith(("/", "./", "../", "~/")) or "\\" in token
 
 
-def _resolve_inline_token(raw_token: str) -> Optional[Dict[str, Any]]:
+def _resolve_inline_token(
+    raw_token: str, *, base_dir: Optional[Path] = None
+) -> Optional[Dict[str, Any]]:
     """Try resolving an inline @token to a local file/snippet attachment."""
     candidates = [raw_token]
     stripped = raw_token.rstrip(",;.)]}")
@@ -368,11 +399,11 @@ def _resolve_inline_token(raw_token: str) -> Optional[Dict[str, Any]]:
 
     for cand in candidates:
         try:
-            path_obj, _, _ = parse_file_reference(cand)
+            path_obj, _, _ = parse_file_reference(cand, base_dir=base_dir)
         except ValueError:
             continue
         if path_obj.is_file():
-            return read_attachment(cand)
+            return read_attachment(cand, base_dir=base_dir)
 
     if _looks_like_explicit_path(raw_token):
         raise FileNotFoundError(f"Attached file not found: {raw_token}")
@@ -382,6 +413,8 @@ def _resolve_inline_token(raw_token: str) -> Optional[Dict[str, Any]]:
 def inject_attachments_into_message(
     user_text: str,
     pending_attachments: Optional[List[Dict[str, Any]]] = None,
+    *,
+    base_dir: Optional[Path] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """
     Expand inline ``@path/to/file`` references and prepend queued attachments.
@@ -389,6 +422,8 @@ def inject_attachments_into_message(
     Only ``@token`` references that resolve to an existing file (or start with an
     explicit path prefix ``./``, ``../``, ``/``, ``~/``) are treated as file
     injections; emails and plain ``@mentions`` are preserved untouched.
+
+    If ``base_dir`` is provided, relative paths are resolved against it instead of CWD.
     """
     injected: List[Dict[str, Any]] = list(pending_attachments or [])
     seen_labels = {a["label"] for a in injected}
@@ -396,7 +431,7 @@ def inject_attachments_into_message(
     def _replace_match(match: re.Match[str]) -> str:
         ws = match.group(1)
         token = match.group(2) or match.group(3) or match.group(4) or ""
-        attachment = _resolve_inline_token(token)
+        attachment = _resolve_inline_token(token, base_dir=base_dir)
         if attachment is None:
             return match.group(0)
 

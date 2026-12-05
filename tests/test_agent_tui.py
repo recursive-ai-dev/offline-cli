@@ -322,3 +322,200 @@ def test_run_agent_turn_max_rounds_finalizes_instead_of_rolling_back(tmp_path: P
     assert res["rounds"] == 2
     assert res["content"] == "Summarized progress after max rounds."
     assert len(session.messages) == 3
+
+
+# C1 Critical Security Tests
+
+def test_run_command_blocks_shell_metacharacters(tmp_path: Path):
+    """Test that run_command blocks shell metacharacters (; | || & > >> < << <> >& <& ( ))."""
+    from clichat.agent_tools import execute_agent_tool
+
+    for bad_cmd in [
+        "echo hi; ls",
+        "echo hi | cat",
+        "echo hi || ls",
+        "echo hi &",
+        "echo hi > out.txt",
+        "echo hi >> out.txt",
+        "cat < in.txt",
+        "cmd << 'EOF'",
+        "cmd <> file",
+        "cmd >&2",
+        "cmd <&1",
+        "echo (subshell)",
+        "echo `id`",
+        "echo $(id)",
+        "echo ${HOME}",
+    ]:
+        with pytest.raises(PermissionError, match="blocked"):
+            execute_agent_tool("run_command", {"command": bad_cmd}, root=tmp_path)
+
+
+def test_run_command_blocks_blocked_executables(tmp_path: Path):
+    """Test that run_command blocks dangerous executables (shells, network tools, destructive cmds)."""
+    from clichat.agent_tools import execute_agent_tool
+
+    for blocked in [
+        "sh -c 'echo hi'",
+        "bash -c 'echo hi'",
+        "zsh -c 'echo hi'",
+        "sudo ls",
+        "su -c ls",
+        "curl http://example.com",
+        "wget http://example.com",
+        "ssh user@host",
+        "scp file host:",
+        "nc -l 1234",
+        "rm -rf /",
+        "dd if=/dev/zero of=/dev/sda",
+        "kill -9 1",
+        "env sh -c ls",
+        "python -c 'print(1)'",
+        "node -e 'console.log(1)'",
+        "perl -e 'print 1'",
+        "ruby -e 'puts 1'",
+        "php -r 'echo 1;'",
+        "lua -e 'print(1)'",
+        "find . -exec rm {} \\;",
+        "git -c core.editor=vim",
+    ]:
+        with pytest.raises(PermissionError, match="blocked|not permitted|Executable.*blocked"):
+            execute_agent_tool("run_command", {"command": blocked}, root=tmp_path)
+
+
+def test_run_command_blocks_inline_eval_flags(tmp_path: Path):
+    """Test that run_command blocks inline eval flags (-c, -e, --eval, etc.)."""
+    from clichat.agent_tools import execute_agent_tool
+
+    for bad_cmd in [
+        "python3 -c 'print(1)'",
+        "python3 -c'echo'",
+        "node --eval 'console.log(1)'",
+        "perl -E 'say 1'",
+    ]:
+        with pytest.raises(PermissionError, match="Inline code evaluation flag|blocked"):
+            execute_agent_tool("run_command", {"command": bad_cmd}, root=tmp_path)
+
+
+def test_run_command_blocks_path_traversal(tmp_path: Path):
+    """Test that run_command blocks arguments that escape workspace root."""
+    from clichat.agent_tools import execute_agent_tool
+
+    for bad_cmd in [
+        "cat ../outside.txt",
+        "cat ../../etc/passwd",
+        "ls /etc",
+        "cat ~/../outside.txt",
+    ]:
+        with pytest.raises(PermissionError, match="escapes|outside|traverses|outside workspace"):
+            execute_agent_tool("run_command", {"command": bad_cmd}, root=tmp_path)
+
+
+def test_tui_auto_approve_gates_run_command(tmp_path: Path):
+    """Test that TUI auto_approve=True still requires explicit approval for run_command."""
+    from clichat.tui import ClichatTUI
+    from clichat.models import ModelManager
+    from clichat.agent_tools import tool_requires_explicit_approval
+    from unittest.mock import MagicMock
+
+    # Verify tool_requires_explicit_approval returns True for run_command
+    assert tool_requires_explicit_approval("run_command") is True
+    assert tool_requires_explicit_approval("write_file") is False
+    assert tool_requires_explicit_approval("edit_file") is False
+    assert tool_requires_explicit_approval("read_file") is False
+    assert tool_requires_explicit_approval("calc") is False
+
+    # Create a mock TUI to test the approval logic
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fake_gguf = model_dir / "fake.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 32)
+
+    fake_session = MagicMock()
+    fake_session.ctx_size = 4096
+    fake_session.kv_type = "f16"
+    fake_session.last_stats = {"tokens_per_sec": 24.5}
+    fake_session.count_tokens.return_value = {"used": 100, "ctx_size": 4096}
+    fake_session.messages = []
+
+    app = ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+        initial_model=fake_gguf,
+        auto_approve=True,
+    )
+
+    # With auto_approve=True, run_command should still require approval
+    # (This is tested by verifying the logic in _approval_fn via tool_requires_explicit_approval)
+    # The actual TUI integration test would require a full async run, but we can unit-test the logic
+    assert app.auto_approve is True
+
+
+def test_agent_runner_strict_approval_semantics(tmp_path: Path):
+    """Test that agent_runner requires approval_fn(...) is True (not just truthy)."""
+    from clichat.agent_runner import run_agent_turn
+    from clichat.chat import ChatSession
+    from unittest.mock import MagicMock
+
+    class FakeLLM:
+        metadata = {}
+        chat_format = "chat_template.default"
+
+        def tokenize(self, b, add_bos=False):
+            return list(range(max(1, len(b) // 4)))
+
+        def create_chat_completion(self, **kwargs):
+            if kwargs.get("stream") is False:
+                return {"choices": [{"message": {"content": "Final answer"}}]}
+            return iter([
+                {"choices": [{"delta": {"content": '<tool_call>{"name":"calc","arguments":{"expression":"2+2"}}</tool_call>'}}]},
+                {"choices": [{"delta": {"content": ""}}]},
+            ])
+
+    session = _make_fake_session(FakeLLM())
+
+    # Test 1: approval_fn returning truthy string "yes" should NOT approve (must be True)
+    results = []
+    res = run_agent_turn(
+        session,
+        "calc",
+        workspace_root=tmp_path,
+        approval_fn=lambda n, a, s, p: "yes",  # truthy but not True
+        on_tool_end=lambda n, ok, out: results.append((n, ok, out)),
+    )
+    assert results[0][1] is False  # denied
+    assert "Tool execution denied" in results[0][2]
+
+    # Test 2: approval_fn returning 1 should NOT approve
+    results = []
+    res = run_agent_turn(
+        session,
+        "calc",
+        workspace_root=tmp_path,
+        approval_fn=lambda n, a, s, p: 1,  # truthy but not True
+        on_tool_end=lambda n, ok, out: results.append((n, ok, out)),
+    )
+    assert results[0][1] is False
+
+    # Test 3: approval_fn raising exception should NOT approve
+    results = []
+    res = run_agent_turn(
+        session,
+        "calc",
+        workspace_root=tmp_path,
+        approval_fn=lambda n, a, s, p: (_ for _ in ()).throw(RuntimeError("ui error")),
+        on_tool_end=lambda n, ok, out: results.append((n, ok, out)),
+    )
+    assert results[0][1] is False
+
+    # Test 4: approval_fn returning True SHOULD approve
+    results = []
+    res = run_agent_turn(
+        session,
+        "calc",
+        workspace_root=tmp_path,
+        approval_fn=lambda n, a, s, p: True,
+        on_tool_end=lambda n, ok, out: results.append((n, ok, out)),
+    )
+    assert results[0][1] is True

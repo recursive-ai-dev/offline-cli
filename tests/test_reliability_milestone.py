@@ -944,5 +944,278 @@ class MemoryEstimationTests(unittest.TestCase):
             self.assertGreater(info["estimated_peak_ram_bytes"], info["estimated_kv_bytes"])
 
 
+class AgentToolsTOCTOUAndSymlinkTests(unittest.TestCase):
+    """C2: TOCTOU/symlink escape tests for write_file, edit_file, revert_last_file_change, build_agent_system_prompt."""
+
+    def test_write_file_blocks_symlink_escape_and_toctou(self) -> None:
+        """Test that write_file blocks symlink escapes and is TOCTOU-safe."""
+        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ws = tmp_dir / "ws"
+            ws.mkdir()
+            outside = tmp_dir / "outside"
+            outside.mkdir()
+            secret = outside / "secret.txt"
+            secret.write_text("OUTSIDE-SECRET\n", encoding="utf-8")
+
+            # Symlink inside workspace pointing outside
+            os.symlink(secret, ws / "escape_link.txt")
+
+            undo_stack: list[FileChangeRecord] = []
+
+            # write_file through escape_link.txt should be blocked
+            with self.assertRaises(PermissionError):
+                execute_agent_tool(
+                    "write_file",
+                    {"path": "escape_link.txt", "content": "malicious"},
+                    root=ws,
+                    undo_stack=undo_stack,
+                )
+
+            # Direct traversal should be blocked
+            with self.assertRaises(PermissionError):
+                execute_agent_tool(
+                    "write_file",
+                    {"path": "../outside/secret.txt", "content": "malicious"},
+                    root=ws,
+                    undo_stack=undo_stack,
+                )
+
+            # Valid write should work
+            out = execute_agent_tool(
+                "write_file",
+                {"path": "safe.txt", "content": "hello"},
+                root=ws,
+                undo_stack=undo_stack,
+            )
+            self.assertIn("Created safe.txt", out)
+            self.assertEqual((ws / "safe.txt").read_text(), "hello")
+
+    def test_edit_file_blocks_symlink_escape_and_toctou(self) -> None:
+        """Test that edit_file blocks symlink escapes and is TOCTOU-safe."""
+        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ws = tmp_dir / "ws"
+            ws.mkdir()
+            outside = tmp_dir / "outside"
+            outside.mkdir()
+            secret = outside / "secret.txt"
+            secret.write_text("OUTSIDE-SECRET\n", encoding="utf-8")
+
+            # Create a legitimate file to edit
+            (ws / "target.txt").write_text("original content\n", encoding="utf-8")
+
+            # Symlink pointing outside
+            os.symlink(secret, ws / "escape_link.txt")
+
+            undo_stack: list[FileChangeRecord] = []
+
+            # edit_file through escape_link.txt should be blocked
+            with self.assertRaises(PermissionError):
+                execute_agent_tool(
+                    "edit_file",
+                    {"path": "escape_link.txt", "old_string": "OUTSIDE", "new_string": "HACKED"},
+                    root=ws,
+                    undo_stack=undo_stack,
+                )
+
+            # Valid edit should work
+            out = execute_agent_tool(
+                "edit_file",
+                {"path": "target.txt", "old_string": "original", "new_string": "modified"},
+                root=ws,
+                undo_stack=undo_stack,
+            )
+            self.assertIn("Edited target.txt", out)
+            self.assertEqual((ws / "target.txt").read_text(), "modified content\n")
+
+    def test_revert_last_file_change_blocks_symlink_escape(self) -> None:
+        """Test that revert_last_file_change is safe against symlink TOCTOU."""
+        from clichat.agent_tools import execute_agent_tool, revert_last_file_change, FileChangeRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ws = tmp_dir / "ws"
+            ws.mkdir()
+            outside = tmp_dir / "outside"
+            outside.mkdir()
+
+            undo_stack: list[FileChangeRecord] = []
+
+            # Create a file and then replace it with a symlink to outside
+            execute_agent_tool(
+                "write_file",
+                {"path": "victim.txt", "content": "original\n"},
+                root=ws,
+                undo_stack=undo_stack,
+            )
+
+            # Now simulate a race: replace victim.txt with symlink to outside
+            outside_target = outside / "target.txt"
+            outside_target.write_text("OUTSIDE-DATA\n", encoding="utf-8")
+            (ws / "victim.txt").unlink()
+            os.symlink(outside_target, ws / "victim.txt")
+
+            # revert should refuse to operate on the symlink (secure behavior)
+            with self.assertRaises(PermissionError) as cm:
+                revert_last_file_change(undo_stack)
+            self.assertIn("Refusing to operate on symbolic link", str(cm.exception))
+
+            # Outside file should be untouched
+            self.assertEqual(outside_target.read_text(), "OUTSIDE-DATA\n")
+
+    def test_build_agent_system_prompt_blocks_claude_md_symlink_escape(self) -> None:
+        """Test that build_agent_system_prompt doesn't leak outside files via CLAUDE.md symlink."""
+        from clichat.agent_tools import build_agent_system_prompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ws = tmp_dir / "ws"
+            ws.mkdir()
+            outside = tmp_dir / "outside"
+            outside.mkdir()
+            ssh_key = outside / "id_rsa"
+            ssh_key.write_text("PRIVATE KEY MATERIAL\n", encoding="utf-8")
+
+            # Create CLAUDE.md as symlink to outside SSH key
+            os.symlink(ssh_key, ws / "CLAUDE.md")
+
+            # build_agent_system_prompt should not read the symlink target
+            prompt = build_agent_system_prompt(ws)
+            # Should not contain the private key material
+            self.assertNotIn("PRIVATE KEY MATERIAL", prompt)
+            # Should not crash
+            self.assertIn("clichat", prompt)
+
+            # Test with AGENTS.md symlink too
+            os.symlink(ssh_key, ws / "AGENTS.md")
+            (ws / "CLAUDE.md").unlink()  # Remove CLAUDE.md so AGENTS.md is read
+            prompt2 = build_agent_system_prompt(ws)
+            self.assertNotIn("PRIVATE KEY MATERIAL", prompt2)
+
+    def test_concurrent_toctou_write_file_race(self) -> None:
+        """Test concurrent TOCTOU race on write_file never leaks outside workspace."""
+        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ws = tmp_dir / "ws"
+            ws.mkdir()
+            outside = tmp_dir / "outside"
+            outside.mkdir()
+            outside_target = outside / "target.txt"
+            outside_target.write_text("OUTSIDE-RACE-LEAK\n", encoding="utf-8")
+
+            race_target = ws / "race_target.txt"
+            race_target.write_text("SAFE-INSIDE\n", encoding="utf-8")
+
+            stop_flag = threading.Event()
+            errors: list[str] = []
+
+            def racer() -> None:
+                toggle = False
+                while not stop_flag.is_set():
+                    tmp_link = ws / ".race_tmp"
+                    try:
+                        tmp_link.unlink(missing_ok=True)
+                        if toggle:
+                            os.symlink(outside_target, tmp_link)
+                        else:
+                            tmp_link.write_text("SAFE-INSIDE\n", encoding="utf-8")
+                        os.replace(tmp_link, race_target)
+                    except OSError:
+                        pass
+                    toggle = not toggle
+
+            t = threading.Thread(target=racer, daemon=True)
+            t.start()
+
+            undo_stack: list[FileChangeRecord] = []
+            try:
+                for _ in range(100):
+                    try:
+                        execute_agent_tool(
+                            "write_file",
+                            {"path": "race_target.txt", "content": "new-content\n"},
+                            root=ws,
+                            undo_stack=undo_stack,
+                        )
+                        # Verify outside file was not modified
+                        if outside_target.read_text() != "OUTSIDE-RACE-LEAK\n":
+                            errors.append("Outside file was modified!")
+                            break
+                    except (PermissionError, FileNotFoundError, OSError):
+                        pass
+            finally:
+                stop_flag.set()
+                t.join(timeout=2)
+
+            self.assertEqual(errors, [])
+
+    def test_concurrent_toctou_edit_file_race(self) -> None:
+        """Test concurrent TOCTOU race on edit_file never leaks outside workspace."""
+        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ws = tmp_dir / "ws"
+            ws.mkdir()
+            outside = tmp_dir / "outside"
+            outside.mkdir()
+            outside_target = outside / "target.txt"
+            outside_target.write_text("OUTSIDE-RACE-LEAK\n", encoding="utf-8")
+
+            race_target = ws / "race_target.txt"
+            race_target.write_text("SAFE-INSIDE\noriginal\n", encoding="utf-8")
+
+            stop_flag = threading.Event()
+            errors: list[str] = []
+
+            def racer() -> None:
+                toggle = False
+                while not stop_flag.is_set():
+                    tmp_link = ws / ".race_tmp"
+                    try:
+                        tmp_link.unlink(missing_ok=True)
+                        if toggle:
+                            os.symlink(outside_target, tmp_link)
+                        else:
+                            tmp_link.write_text("SAFE-INSIDE\noriginal\n", encoding="utf-8")
+                        os.replace(tmp_link, race_target)
+                    except OSError:
+                        pass
+                    toggle = not toggle
+
+            t = threading.Thread(target=racer, daemon=True)
+            t.start()
+
+            undo_stack: list[FileChangeRecord] = []
+            try:
+                for _ in range(100):
+                    try:
+                        execute_agent_tool(
+                            "edit_file",
+                            {"path": "race_target.txt", "old_string": "original", "new_string": "modified"},
+                            root=ws,
+                            undo_stack=undo_stack,
+                        )
+                        if outside_target.read_text() != "OUTSIDE-RACE-LEAK\n":
+                            errors.append("Outside file was modified!")
+                            break
+                    except (PermissionError, FileNotFoundError, OSError, ValueError):
+                        pass
+            finally:
+                stop_flag.set()
+                t.join(timeout=2)
+
+            self.assertEqual(errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()

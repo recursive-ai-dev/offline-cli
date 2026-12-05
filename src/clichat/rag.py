@@ -638,38 +638,33 @@ def query_index(
     Never fabricates citations to arbitrary chunks when no lexical or positive
     semantic match exists.
     """
+    import heapq
+
     if top_k <= 0:
         raise ValueError("top_k must be positive")
     db_path = resolve_index_path(index_name, index_dir)
     if not db_path.is_file():
         raise FileNotFoundError(f"Index '{index_name}' not found at {db_path}")
 
-    conn = sqlite3.connect(str(db_path))
+    # Open in read-only URI mode with fallback
     try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        # Read meta
         meta = {str(k): str(v) for k, v in conn.execute("SELECT key, value FROM meta").fetchall()}
-        all_rows = conn.execute(
-            "SELECT id, rel_path, start_line, end_line, content, vector FROM chunks"
-        ).fetchall()
-        if not all_rows:
-            return {"index_name": index_name, "mode": "fts", "results": []}
 
-        by_id: Dict[int, Dict[str, Any]] = {
-            int(r[0]): {
-                "id": int(r[0]),
-                "rel_path": str(r[1]),
-                "start_line": int(r[2]),
-                "end_line": int(r[3]),
-                "content": str(r[4]),
-                "vector": r[5],
-            }
-            for r in all_rows
-        }
+        # O(1) emptiness check instead of full table scan
+        empty_check = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone()
+        if not empty_check:
+            return {"index_name": index_name, "mode": "fts", "results": []}
 
         query_terms = _extract_query_terms(query)
         fts_ranks: Dict[int, int] = {}
         fts_expr = " OR ".join(f'"{t}"' for t in query_terms) if query_terms else ""
+        limit = max(top_k * 6, 30)
         if fts_expr:
-            limit = max(top_k * 6, 30)
             try:
                 fts_rows = conn.execute(
                     "SELECT rowid, bm25(chunks_fts, 2.0, 1.0) AS rank "
@@ -707,32 +702,54 @@ def query_index(
         vec_sims: Dict[int, float] = {}
         mode = "fts"
 
+        # Hybrid vector search: only if index has vectors, model exists, and at least one vector is present
         if (
             stored_dim > 0
             and eff_model
             and Path(eff_model).is_file()
-            and any(item["vector"] is not None for item in by_id.values())
         ):
-            try:
-                q_vecs, _ = _embed_texts(eff_model, [query])
-                q_vec = q_vecs[0] if q_vecs else None
-            except Exception:
-                q_vec = None
+            # Quick check: does any row have a vector?
+            has_vector = conn.execute(
+                "SELECT 1 FROM chunks WHERE vector IS NOT NULL LIMIT 1"
+            ).fetchone()
+            if has_vector:
+                try:
+                    q_vecs, _ = _embed_texts(eff_model, [query])
+                    q_vec = q_vecs[0] if q_vecs else None
+                except Exception:
+                    q_vec = None
 
-            if q_vec is not None and len(q_vec) == stored_dim:
-                mode = "hybrid"
-                scored_vec: List[Tuple[float, int]] = []
-                for cid, item in by_id.items():
-                    blob = item["vector"]
-                    if blob is None:
-                        continue
-                    sim = _cosine_dot(q_vec, _unpack_vector(blob))
-                    if sim > 0.0:
-                        scored_vec.append((sim, cid))
-                        vec_sims[cid] = sim
-                scored_vec.sort(key=lambda pair: pair[0], reverse=True)
-                for pos, (_, cid) in enumerate(scored_vec[: max(top_k * 6, 30)], 1):
-                    vec_ranks[cid] = pos
+                if q_vec is not None and len(q_vec) == stored_dim:
+                    mode = "hybrid"
+                    # Stream vectors in batches, maintain bounded min-heap
+                    vec_limit = max(top_k * 6, 30)
+                    # Min-heap of (sim, -cid) to keep top vec_limit positive similarities
+                    heap: List[Tuple[float, int]] = []
+
+                    cur = conn.execute("SELECT id, vector FROM chunks WHERE vector IS NOT NULL")
+                    while True:
+                        rows = cur.fetchmany(512)
+                        if not rows:
+                            break
+                        for cid, blob in rows:
+                            sim = _cosine_dot(q_vec, _unpack_vector(blob))
+                            if sim > 0.0:
+                                if len(heap) < vec_limit:
+                                    heapq.heappush(heap, (sim, -cid))
+                                    vec_sims[cid] = sim
+                                else:
+                                    # heap[0] is smallest sim (since min-heap on sim)
+                                    if sim > heap[0][0]:
+                                        old_sim, old_neg_cid = heapq.heapreplace(heap, (sim, -cid))
+                                        # Remove old vec_sim entry
+                                        old_cid = -old_neg_cid
+                                        vec_sims.pop(old_cid, None)
+                                        vec_sims[cid] = sim
+
+                    # Extract top vec_limit from heap, sorted by sim descending
+                    scored_vec = sorted([(-neg_cid, sim) for sim, neg_cid in heap], key=lambda p: p[1], reverse=True)
+                    for pos, (cid, _) in enumerate(scored_vec, 1):
+                        vec_ranks[cid] = pos
 
         # Reciprocal Rank Fusion (RRF) + term coverage & positive similarity weighting
         rrf_k = 60.0
@@ -740,10 +757,32 @@ def query_index(
         if not candidate_ids:
             return {"index_name": index_name, "mode": mode, "results": []}
 
+        # Fetch content ONLY for candidate_ids via parameterized IN query (batched)
+        by_id: Dict[int, Dict[str, Any]] = {}
+        id_list = list(candidate_ids)
+        # SQLite has a limit of 999 parameters per query; batch in chunks of 500
+        for i in range(0, len(id_list), 500):
+            batch = id_list[i:i + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT id, rel_path, start_line, end_line, content FROM chunks WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for r in rows:
+                by_id[int(r[0])] = {
+                    "id": int(r[0]),
+                    "rel_path": str(r[1]),
+                    "start_line": int(r[2]),
+                    "end_line": int(r[3]),
+                    "content": str(r[4]),
+                }
+
         term_set = set(query_terms)
         scored: List[Tuple[float, int]] = []
         for cid in candidate_ids:
-            item = by_id[cid]
+            item = by_id.get(cid)
+            if item is None:
+                continue
             score = 0.0
             if cid in fts_ranks:
                 score += 1.0 / (rrf_k + fts_ranks[cid])

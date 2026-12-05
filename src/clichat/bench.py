@@ -9,8 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-import llama_cpp
-
+from ._llama_compat import read_perf_timings, reset_perf_timings, safe_detokenize, safe_tokenize
 from .chat import _REAL_LLAMA_CLS, ChatSession
 
 
@@ -48,13 +47,13 @@ def _build_synthetic_prompt(session: ChatSession, target_tokens: int) -> str:
     unit = "Local CPU inference benchmark token sequence for measurement. "
     if session.llm is not None and hasattr(session.llm, "tokenize"):
         try:
-            unit_toks = session.llm.tokenize(unit.encode("utf-8"), add_bos=False)
+            unit_toks = safe_tokenize(session.llm, unit.encode("utf-8"), add_bos=False)
             if isinstance(unit_toks, list) and len(unit_toks) > 0:
                 repeats = max(1, (target_tokens + len(unit_toks) - 1) // len(unit_toks))
                 text = unit * repeats
-                toks = session.llm.tokenize(text.encode("utf-8"), add_bos=False)
+                toks = safe_tokenize(session.llm, text.encode("utf-8"), add_bos=False)
                 if isinstance(toks, list) and len(toks) > target_tokens and hasattr(session.llm, "detokenize"):
-                    trimmed = session.llm.detokenize(toks[:target_tokens])
+                    trimmed = safe_detokenize(session.llm, toks[:target_tokens])
                     if isinstance(trimmed, bytes):
                         decoded = trimmed.decode("utf-8", errors="ignore").strip()
                         if decoded:
@@ -133,7 +132,7 @@ def run_model_benchmark(
                             and isinstance(session.llm, _REAL_LLAMA_CLS)
                         )
                         if use_native_perf:
-                            llama_cpp.llama_perf_context_reset(session.llm.ctx)
+                            reset_perf_timings(session.llm)
 
                         list(session.complete(prompt_text, max_tokens=gen_tokens))
                         stats = session.last_stats or {}
@@ -147,13 +146,14 @@ def run_model_benchmark(
                         n_prompt_eval = prompt_tokens
 
                         if use_native_perf:
-                            perf = llama_cpp.llama_perf_context(session.llm.ctx)
-                            if perf.n_p_eval > 0 and perf.t_p_eval_ms > 0:
-                                n_prompt_eval = int(perf.n_p_eval)
-                                pp_tok_s = perf.n_p_eval / (perf.t_p_eval_ms / 1000.0)
-                            if perf.n_eval > 0 and perf.t_eval_ms > 0:
-                                comp_tok = int(perf.n_eval)
-                                tg_tok_s = perf.n_eval / (perf.t_eval_ms / 1000.0)
+                            perf = read_perf_timings(session.llm)
+                            if perf is not None:
+                                if perf["n_p_eval"] > 0 and perf["t_p_eval_ms"] > 0:
+                                    n_prompt_eval = int(perf["n_p_eval"])
+                                    pp_tok_s = perf["n_p_eval"] / (perf["t_p_eval_ms"] / 1000.0)
+                                if perf["n_eval"] > 0 and perf["t_eval_ms"] > 0:
+                                    comp_tok = int(perf["n_eval"])
+                                    tg_tok_s = perf["n_eval"] / (perf["t_eval_ms"] / 1000.0)
 
                         if pp_tok_s <= 0.0:
                             est_prompt = session._count_text_tokens(prompt_text) or prompt_tokens

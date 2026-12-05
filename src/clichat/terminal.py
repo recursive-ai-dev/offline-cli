@@ -10,6 +10,7 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.prompt import Prompt
 
+from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS
 from .models import ModelManager
 from .prompts import list_prompt_profiles, profile_display_name
 from .rag import list_indexes
@@ -62,6 +63,7 @@ SLASH_COMMANDS: List[str] = [
     "/stats",
     "/save",
     "/load",
+    "/recover",
 ]
 
 SET_PARAM_KEYS: List[str] = [
@@ -90,6 +92,50 @@ COMMON_CHAT_FORMATS: List[str] = [
     "zephyr",
     "alpaca",
     "vicuna",
+]
+
+IMAGE_SLASH_COMMANDS: List[str] = [
+    "/help",
+    "/h",
+    "/exit",
+    "/quit",
+    "/q",
+    "/neg",
+    "/negative",
+    "/size",
+    "/steps",
+    "/cfg",
+    "/sampler",
+    "/scheduler",
+    "/seed",
+    "/output",
+    "/out",
+    "/params",
+    "/set",
+    "/info",
+    "/history",
+    "/hist",
+    "/regen",
+    "/retry",
+    "/model",
+    "/m",
+]
+
+IMAGE_SET_PARAM_KEYS: List[str] = [
+    "width",
+    "height",
+    "steps",
+    "cfg",
+    "guidance",
+    "sampler",
+    "scheduler",
+    "seed",
+    "threads",
+    "strength",
+    "clip_skip",
+    "batch_count",
+    "vae_tiling",
+    "negative",
 ]
 
 
@@ -144,23 +190,49 @@ def complete_candidates(
     presets: Optional[Iterable[str]] = None,
     branches: Optional[Iterable[str]] = None,
     prompt_dir: Optional[Path] = None,
+    image_mode: bool = False,
 ) -> List[str]:
     """Compute context-aware completion candidates for the interactive chat prompt."""
     stripped_left = line_buffer.lstrip()
     if not stripped_left.startswith("/"):
-        if text.startswith("@") and len(text) >= 1:
+        if not image_mode and text.startswith("@") and len(text) >= 1:
             return [f"@{p}" for p in _complete_filesystem_paths(text[1:])]
         return []
 
     ends_with_space = line_buffer.endswith((" ", "\t"))
     tokens = stripped_left.split()
 
+    active_commands = IMAGE_SLASH_COMMANDS if image_mode else SLASH_COMMANDS
     # Completing the slash command itself (e.g., "/mo" or "/")
     if len(tokens) == 0 or (len(tokens) == 1 and not ends_with_space):
-        return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(text)]
+        return [cmd for cmd in active_commands if cmd.startswith(text)]
 
     cmd = tokens[0].lower()
     arg_index = len(tokens) if ends_with_space else len(tokens) - 1
+
+    if image_mode:
+        if cmd == "/set":
+            if arg_index == 1:
+                return [k for k in IMAGE_SET_PARAM_KEYS if k.startswith(text)]
+            if arg_index == 2 and len(tokens) >= 2:
+                subkey = tokens[1].lower().replace("-", "_")
+                if subkey == "sampler":
+                    return [s for s in IMAGE_SAMPLERS if s.startswith(text.lower())]
+                if subkey == "scheduler":
+                    return [s for s in IMAGE_SCHEDULERS if s.startswith(text.lower())]
+                if subkey == "vae_tiling":
+                    return [v for v in ("on", "off") if v.startswith(text.lower())]
+            return []
+        if cmd == "/sampler" and arg_index == 1:
+            return [s for s in IMAGE_SAMPLERS if s.startswith(text.lower())]
+        if cmd == "/scheduler" and arg_index == 1:
+            return [s for s in IMAGE_SCHEDULERS if s.startswith(text.lower())]
+        if cmd == "/size" and arg_index == 1:
+            return [s for s in ("512x512", "768x512", "512x768", "768x768", "1024x1024") if s.startswith(text)]
+        if cmd in ("/neg", "/negative") and arg_index == 1:
+            return [w for w in ("clear",) if w.startswith(text.lower())]
+        if cmd in ("/output", "/out"):
+            return _complete_filesystem_paths(text)
 
     if cmd == "/set":
         if arg_index == 1:
@@ -252,6 +324,7 @@ class ReadlineSession:
         presets_getter: Callable[[], Iterable[str]],
         branches_getter: Optional[Callable[[], Iterable[str]]] = None,
         prompt_dir_getter: Optional[Callable[[], Optional[Path]]] = None,
+        image_mode_getter: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.history_file = history_file
         self._model_dir_getter = model_dir_getter
@@ -259,6 +332,7 @@ class ReadlineSession:
         self._presets_getter = presets_getter
         self._branches_getter = branches_getter or (lambda: ())
         self._prompt_dir_getter = prompt_dir_getter or (lambda: None)
+        self._image_mode_getter = image_mode_getter or (lambda: False)
         self._readline: object = None
         self._old_completer: object = None
         self._old_delims: Optional[str] = None
@@ -295,6 +369,7 @@ class ReadlineSession:
                     presets=self._presets_getter(),
                     branches=self._branches_getter(),
                     prompt_dir=self._prompt_dir_getter(),
+                    image_mode=self._image_mode_getter(),
                 )
             if state < len(self._matches):
                 return self._matches[state]

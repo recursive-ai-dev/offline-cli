@@ -537,11 +537,13 @@ class TerminalPolishTests(unittest.TestCase):
             "print('RESULT:' + repr(val))\n"
         )
         master, slave = pty.openpty()
+        child_env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
         proc = subprocess.Popen(
             [sys.executable, "-c", code],
             stdin=slave,
             stdout=slave,
             stderr=slave,
+            env=child_env,
             close_fds=True,
         )
         os.close(slave)

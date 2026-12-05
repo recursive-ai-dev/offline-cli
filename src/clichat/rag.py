@@ -5,13 +5,20 @@ import math
 import os
 import re
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-import llama_cpp
 from llama_cpp import Llama
-from llama_cpp._utils import suppress_stdout_stderr
+
+from ._llama_compat import (
+    create_llama_instance,
+    get_pooling_type_mean,
+    safe_embed,
+    suppress_stdout_stderr,
+)
+from .tools import _open_sandbox_fd
 
 _REAL_LLAMA_CLS = Llama
 
@@ -70,8 +77,81 @@ _SKIP_DIR_NAMES = {
     "target",
 }
 
+_RAG_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "been",
+    "being",
+    "but",
+    "by",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "how",
+    "i",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "me",
+    "my",
+    "no",
+    "not",
+    "of",
+    "on",
+    "or",
+    "our",
+    "shall",
+    "should",
+    "so",
+    "some",
+    "such",
+    "than",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "to",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "would",
+    "you",
+    "your",
+}
+
 _INDEX_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _FTS_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[0-9]+|[A-Z]+")
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 
 
@@ -136,7 +216,7 @@ def get_index_metadata(db_path: Path) -> Optional[Dict[str, Any]]:
 
 
 def _collect_indexable_files(source_dir: Path) -> List[Path]:
-    """Recursively gather readable UTF-8 text/source files in source_dir."""
+    """Recursively gather readable indexable files strictly inside source_dir (no symlink escapes)."""
     root = source_dir.expanduser().resolve()
     if not root.exists():
         raise FileNotFoundError(f"Directory not found: {source_dir}")
@@ -144,7 +224,7 @@ def _collect_indexable_files(source_dir: Path) -> List[Path]:
         raise NotADirectoryError(f"Not a directory: {source_dir}")
 
     files: List[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = sorted(
             d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIR_NAMES
         )
@@ -152,9 +232,13 @@ def _collect_indexable_files(source_dir: Path) -> List[Path]:
             if fname.startswith("."):
                 continue
             fpath = Path(dirpath) / fname
-            if fpath.suffix.lower() not in INDEXABLE_EXTENSIONS:
+            if fpath.is_symlink():
                 continue
             try:
+                if not fpath.resolve().is_relative_to(root):
+                    continue
+                if fpath.suffix.lower() not in INDEXABLE_EXTENSIONS:
+                    continue
                 if fpath.stat().st_size > _MAX_FILE_BYTES:
                     continue
             except OSError:
@@ -163,13 +247,38 @@ def _collect_indexable_files(source_dir: Path) -> List[Path]:
     return files
 
 
+def _read_indexed_file_bytes(resolved_source: Path, fpath: Path) -> Optional[bytes]:
+    """Read an indexable file via dir_fd + O_NOFOLLOW so symlink races cannot escape source_dir."""
+    rel = str(fpath.relative_to(resolved_source))
+    try:
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            fd, _, _ = _open_sandbox_fd(resolved_source, rel, expect_dir=False)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE_BYTES:
+                    os.close(fd)
+                    return None
+                with os.fdopen(fd, "rb") as fh:
+                    raw = fh.read(_MAX_FILE_BYTES + 1)
+                return raw if len(raw) <= _MAX_FILE_BYTES else None
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return None
+        return fpath.read_bytes()
+    except (OSError, PermissionError):
+        return None
+
+
 def chunk_text_with_lines(
     text: str,
     *,
     max_chars: int = 1100,
     overlap_chars: int = 180,
 ) -> List[Tuple[int, int, str]]:
-    """Split text into line-bounded chunks returning (start_line, end_line, content)."""
+    """Split text into line-bounded chunks returning exact 1-based (start_line, end_line, content)."""
     lines = text.splitlines()
     if not lines:
         return []
@@ -187,9 +296,18 @@ def chunk_text_with_lines(
             cur_chars += line_len
             end_idx += 1
 
-        chunk_body = "\n".join(lines[start_idx:end_idx]).strip()
-        if chunk_body:
-            chunks.append((start_idx + 1, end_idx, chunk_body))
+        # Trim leading/trailing blank lines so start_line/end_line match the exact slice.
+        actual_start = start_idx
+        actual_end = end_idx
+        while actual_start < actual_end and not lines[actual_start].strip():
+            actual_start += 1
+        while actual_end > actual_start and not lines[actual_end - 1].strip():
+            actual_end -= 1
+
+        if actual_start < actual_end:
+            chunk_body = "\n".join(lines[actual_start:actual_end]).rstrip()
+            if chunk_body:
+                chunks.append((actual_start + 1, actual_end, chunk_body))
 
         if end_idx >= total:
             break
@@ -254,7 +372,7 @@ def _cosine_dot(vec_a: List[float], vec_b: array.array) -> float:
 
 
 def _open_embed_llama(model_path: str, *, batch_size: int = 512) -> Any:
-    """Open a CPU-only Llama instance in embedding=True mode."""
+    """Open a CPU-only Llama instance in embedding=True mode across llama-cpp-python versions."""
     kwargs: Dict[str, Any] = {
         "model_path": str(model_path),
         "embedding": True,
@@ -262,14 +380,17 @@ def _open_embed_llama(model_path: str, *, batch_size: int = 512) -> Any:
         "n_batch": batch_size,
         "n_ubatch": batch_size,
         "n_gpu_layers": 0,
-        "pooling_type": llama_cpp.LLAMA_POOLING_TYPE_MEAN,
         "verbose": False,
         "use_mmap": True,
     }
+    pooling_mean = get_pooling_type_mean()
+    if pooling_mean is not None:
+        kwargs["pooling_type"] = pooling_mean
+
     if Llama is _REAL_LLAMA_CLS:
         with suppress_stdout_stderr(disable=False):
-            return Llama(**kwargs)
-    return Llama(**kwargs)
+            return create_llama_instance(Llama, kwargs)
+    return create_llama_instance(Llama, kwargs)
 
 
 def _embed_texts(
@@ -288,9 +409,13 @@ def _embed_texts(
     try:
         for i in range(0, len(texts), batch_size):
             batch = texts[i : i + batch_size]
-            raw_out = llm.embed(batch, normalize=True, truncate=True)
-            # Handle both batch list-of-vectors and single-item edge returns
-            if len(batch) == 1 and isinstance(raw_out, list) and raw_out and isinstance(raw_out[0], (int, float)):
+            raw_out = safe_embed(llm, batch)
+            if (
+                len(batch) == 1
+                and isinstance(raw_out, list)
+                and raw_out
+                and isinstance(raw_out[0], (int, float))
+            ):
                 batch_items = [raw_out]
             elif isinstance(raw_out, list):
                 batch_items = raw_out
@@ -337,11 +462,8 @@ def build_index(
     chunk_rows: List[Tuple[str, int, int, str]] = []
     indexed_files = 0
     for fpath in files:
-        try:
-            raw_bytes = fpath.read_bytes()
-        except OSError:
-            continue
-        if b"\x00" in raw_bytes:
+        raw_bytes = _read_indexed_file_bytes(resolved_source, fpath)
+        if raw_bytes is None or b"\x00" in raw_bytes:
             continue
         try:
             text = raw_bytes.decode("utf-8")
@@ -421,7 +543,7 @@ def build_index(
         }
         conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", meta_items.items())
         conn.commit()
-    except Exception:
+    except BaseException:
         conn.close()
         tmp_db.unlink(missing_ok=True)
         raise
@@ -441,19 +563,63 @@ def build_index(
     }
 
 
-def _fts_query_string(query: str) -> str:
-    """Convert raw user text into a safe SQLite FTS5 OR query."""
-    words = _FTS_WORD_RE.findall(query)
-    if not words:
-        return ""
+def _extract_query_terms(query: str) -> List[str]:
+    """
+    Extract deduplicated lowercase search terms from a user query.
+
+    Splits CamelCase and snake_case identifiers into subtokens and removes
+    high-frequency stopwords whenever non-stopword content terms exist.
+    """
+    raw_words = _FTS_WORD_RE.findall(query)
+    if not raw_words:
+        return []
+
+    expanded: List[str] = []
+    for word in raw_words:
+        low = word.lower()
+        expanded.append(low)
+        for seg in word.split("_"):
+            if not seg:
+                continue
+            seg_low = seg.lower()
+            if seg_low != low:
+                expanded.append(seg_low)
+            for camel in _CAMEL_SPLIT_RE.findall(seg):
+                c_low = camel.lower()
+                if c_low != seg_low:
+                    expanded.append(c_low)
+
+    deduped: List[str] = []
     seen: set[str] = set()
-    terms: List[str] = []
-    for w in words:
-        low = w.lower()
-        if low not in seen:
-            seen.add(low)
-            terms.append(f'"{low}"')
-    return " OR ".join(terms)
+    for term in expanded:
+        if term not in seen:
+            seen.add(term)
+            deduped.append(term)
+
+    content_terms = [
+        t for t in deduped if t not in _RAG_STOPWORDS and (len(t) >= 2 or t.isdigit())
+    ]
+    return content_terms if content_terms else deduped
+
+
+def _fts_query_string(query: str) -> str:
+    """Convert raw user text into a safe SQLite FTS5 OR query over content terms."""
+    terms = _extract_query_terms(query)
+    if not terms:
+        return ""
+    return " OR ".join(f'"{t}"' for t in terms)
+
+
+def _models_compatible(recorded_path: str, requested_path: str) -> bool:
+    """Return True if requested embedding model matches the index's recorded model."""
+    if not recorded_path:
+        return True
+    try:
+        if Path(recorded_path).resolve() == Path(requested_path).resolve():
+            return True
+    except OSError:
+        pass
+    return Path(recorded_path).name == Path(requested_path).name
 
 
 def query_index(
@@ -462,12 +628,15 @@ def query_index(
     *,
     top_k: int = 4,
     embed_model_path: Optional[str] = None,
+    fallback_embed_model_path: Optional[str] = None,
     index_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Search a local RAG index using hybrid SQLite FTS5 + cosine vector similarity.
 
     Returns dict with keys: ``index_name``, ``mode`` ('hybrid' | 'fts'), ``results``.
+    Never fabricates citations to arbitrary chunks when no lexical or positive
+    semantic match exists.
     """
     if top_k <= 0:
         raise ValueError("top_k must be positive")
@@ -496,24 +665,46 @@ def query_index(
             for r in all_rows
         }
 
+        query_terms = _extract_query_terms(query)
         fts_ranks: Dict[int, int] = {}
-        fts_expr = _fts_query_string(query)
+        fts_expr = " OR ".join(f'"{t}"' for t in query_terms) if query_terms else ""
         if fts_expr:
+            limit = max(top_k * 6, 30)
             try:
                 fts_rows = conn.execute(
-                    "SELECT rowid, bm25(chunks_fts) AS rank "
+                    "SELECT rowid, bm25(chunks_fts, 2.0, 1.0) AS rank "
                     "FROM chunks_fts WHERE chunks_fts MATCH ? "
                     "ORDER BY rank LIMIT ?",
-                    (fts_expr, max(top_k * 4, 20)),
+                    (fts_expr, limit),
                 ).fetchall()
-                for pos, row in enumerate(fts_rows, 1):
-                    fts_ranks[int(row[0])] = pos
             except sqlite3.Error:
-                pass
+                try:
+                    fts_rows = conn.execute(
+                        "SELECT rowid, bm25(chunks_fts) AS rank "
+                        "FROM chunks_fts WHERE chunks_fts MATCH ? "
+                        "ORDER BY rank LIMIT ?",
+                        (fts_expr, limit),
+                    ).fetchall()
+                except sqlite3.Error:
+                    fts_rows = []
+            for pos, row in enumerate(fts_rows, 1):
+                fts_ranks[int(row[0])] = pos
 
         stored_dim = int(meta.get("embedding_dim") or 0)
-        eff_model = embed_model_path or meta.get("embed_model_path") or None
+        recorded_model = meta.get("embed_model_path") or ""
+        if embed_model_path:
+            eff_model = (
+                embed_model_path
+                if _models_compatible(recorded_model, embed_model_path)
+                else None
+            )
+        elif recorded_model:
+            eff_model = recorded_model
+        else:
+            eff_model = fallback_embed_model_path or None
+
         vec_ranks: Dict[int, int] = {}
+        vec_sims: Dict[int, float] = {}
         mode = "fts"
 
         if (
@@ -536,25 +727,37 @@ def query_index(
                     if blob is None:
                         continue
                     sim = _cosine_dot(q_vec, _unpack_vector(blob))
-                    scored_vec.append((sim, cid))
+                    if sim > 0.0:
+                        scored_vec.append((sim, cid))
+                        vec_sims[cid] = sim
                 scored_vec.sort(key=lambda pair: pair[0], reverse=True)
-                for pos, (_, cid) in enumerate(scored_vec[: max(top_k * 4, 20)], 1):
+                for pos, (_, cid) in enumerate(scored_vec[: max(top_k * 6, 30)], 1):
                     vec_ranks[cid] = pos
 
-        # Reciprocal Rank Fusion (RRF) across FTS5 and dense vector ranks
+        # Reciprocal Rank Fusion (RRF) + term coverage & positive similarity weighting
         rrf_k = 60.0
         candidate_ids = set(fts_ranks.keys()) | set(vec_ranks.keys())
         if not candidate_ids:
-            # Fallback to first top_k chunks when query has no punctuation/keywords and no vectors
-            candidate_ids = set(list(by_id.keys())[:top_k])
+            return {"index_name": index_name, "mode": mode, "results": []}
 
+        term_set = set(query_terms)
         scored: List[Tuple[float, int]] = []
         for cid in candidate_ids:
+            item = by_id[cid]
             score = 0.0
             if cid in fts_ranks:
                 score += 1.0 / (rrf_k + fts_ranks[cid])
             if cid in vec_ranks:
-                score += 1.2 / (rrf_k + vec_ranks[cid])
+                score += (1.2 / (rrf_k + vec_ranks[cid])) + (0.02 * vec_sims.get(cid, 0.0))
+            if term_set:
+                haystack_tokens = set(
+                    _FTS_WORD_RE.findall(f"{item['rel_path']}\n{item['content']}".lower())
+                )
+                # Also match subword tokens inside CamelCase/snake_case identifiers.
+                haystack_sub = set(_extract_query_terms(f"{item['rel_path']}\n{item['content']}"))
+                matched = len(term_set & (haystack_tokens | haystack_sub))
+                coverage = matched / len(term_set)
+                score += 0.025 * coverage
             scored.append((score, cid))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -583,13 +786,12 @@ def format_rag_prompt(prompt: str, results: List[Dict[str, Any]]) -> str:
         return prompt
     blocks = []
     for idx, item in enumerate(results, 1):
-        blocks.append(
-            f"[{idx}] {item['citation']}\n{item['content']}"
-        )
+        blocks.append(f"[{idx}] {item['citation']}\n{item['content']}")
     context_text = "\n\n".join(blocks)
     return (
-        "Use the following local knowledge-base excerpts to answer accurately, and cite "
-        "relevant sources inline using [path:start-end] or [1], [2].\n\n"
+        "Use only the following local knowledge-base excerpts to answer accurately. "
+        "Cite sources inline using their exact [path:start-end] tag or [1], [2]; "
+        "do not invent citations, and state clearly if the excerpts do not contain the answer.\n\n"
         f"{context_text}\n\n"
         f"Question:\n{prompt}"
     )

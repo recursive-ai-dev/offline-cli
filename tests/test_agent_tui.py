@@ -1,0 +1,227 @@
+"""Tests for multi-format parsers, coding-agent tools, loader diagnostics, and Textual TUI."""
+
+from pathlib import Path
+import asyncio
+from unittest.mock import MagicMock
+
+import pytest
+
+from clichat._llama_compat import create_llama_instance
+from clichat.agent_runner import run_agent_turn
+from clichat.agent_tools import (
+    FileChangeRecord,
+    execute_agent_tool,
+    preview_tool_action,
+    revert_last_file_change,
+)
+from clichat.models import ModelManager
+from clichat.parsers import (
+    StreamingReasoningParser,
+    parse_all_tool_calls,
+    split_reasoning_and_content,
+    template_opens_thinking,
+)
+from clichat.tui import ClichatTUI
+
+
+def test_split_reasoning_standard_and_gemma4_and_preopened():
+    t1, c1 = split_reasoning_and_content("<think>step 1</think>\nHello!")
+    assert t1 == "step 1"
+    assert c1 == "Hello!"
+
+    t2, c2 = split_reasoning_and_content("<|channel>thought\npondering<channel|>\nFinal answer")
+    assert t2 == "pondering"
+    assert c2 == "Final answer"
+
+    # Pre-opened <think> from template (LFM3 / Qwen3.5)
+    t3, c3 = split_reasoning_and_content("thinking first</think>\nHi there!", initial_in_thinking=True)
+    assert t3 == "thinking first"
+    assert c3 == "Hi there!"
+
+
+def test_streaming_reasoning_parser_splits_partial_tags():
+    parser = StreamingReasoningParser(initial_in_thinking=False)
+    chunks = ["Hello ", "<thi", "nk>sec", "ret</th", "ink> world"]
+    events = []
+    for ch in chunks:
+        events.extend(parser.feed(ch))
+    events.extend(parser.flush())
+
+    thinking = "".join(txt for kind, txt in events if kind == "thinking")
+    content = "".join(txt for kind, txt in events if kind == "content")
+    assert thinking == "secret"
+    assert content == "Hello  world"
+
+
+def test_parse_all_tool_calls_qwen_xml_and_gemma4_and_json():
+    qwen_raw = (
+        "Let me check.\n"
+        "<tool_call>\n"
+        "<function=edit_file>\n"
+        "<parameter=path>\nsrc/app.py\n</parameter>\n"
+        "<parameter=old_string>\na = 1\n</parameter>\n"
+        "<parameter=new_string>\na = 2\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    cleaned, calls = parse_all_tool_calls(qwen_raw)
+    assert cleaned == "Let me check."
+    assert len(calls) == 1
+    assert calls[0]["name"] == "edit_file"
+    assert calls[0]["arguments"] == {"path": "src/app.py", "old_string": "a = 1", "new_string": "a = 2"}
+
+    gemma_raw = '<|tool_call>call:read_file{end_line:50,path:<|"|>README.md<|"|>,start_line:1}<tool_call|>'
+    cleaned2, calls2 = parse_all_tool_calls(gemma_raw)
+    assert cleaned2 == ""
+    assert len(calls2) == 1
+    assert calls2[0]["name"] == "read_file"
+    assert calls2[0]["arguments"] == {"end_line": 50, "path": "README.md", "start_line": 1}
+
+
+def test_template_opens_thinking_detection():
+    assert template_opens_thinking('{% if enable_thinking %}{{- "<think>" -}}{% endif %}') is True
+    assert template_opens_thinking("<|turn>model\n") is False
+
+
+def test_agent_tools_write_edit_undo_and_run_command(tmp_path: Path):
+    undo_stack: list[FileChangeRecord] = []
+
+    out1 = execute_agent_tool(
+        "write_file",
+        {"path": "hello.py", "content": "x = 1\ny = 2\n"},
+        root=tmp_path,
+        undo_stack=undo_stack,
+    )
+    assert "Created hello.py" in out1
+    assert (tmp_path / "hello.py").read_text() == "x = 1\ny = 2\n"
+
+    summary, preview = preview_tool_action(
+        "edit_file",
+        {"path": "hello.py", "old_string": "x = 1", "new_string": "x = 42"},
+        root=tmp_path,
+    )
+    assert "Edit hello.py" in summary
+    assert "-x = 1" in preview and "+x = 42" in preview
+
+    out2 = execute_agent_tool(
+        "edit_file",
+        {"path": "hello.py", "old_string": "x = 1", "new_string": "x = 42"},
+        root=tmp_path,
+        undo_stack=undo_stack,
+    )
+    assert "+x = 42" in out2
+    assert (tmp_path / "hello.py").read_text() == "x = 42\ny = 2\n"
+
+    cmd_out = execute_agent_tool("run_command", {"command": "python3 hello.py && echo ok"}, root=tmp_path)
+    assert "Exit code: 0" in cmd_out
+    assert "ok" in cmd_out
+
+    assert revert_last_file_change(undo_stack) is not None
+    assert (tmp_path / "hello.py").read_text() == "x = 1\ny = 2\n"
+    assert revert_last_file_change(undo_stack) is not None
+    assert not (tmp_path / "hello.py").exists()
+
+    with pytest.raises(PermissionError):
+        execute_agent_tool("write_file", {"path": "../escape.txt", "content": "bad"}, root=tmp_path)
+
+
+def test_create_llama_instance_surfaces_probe_error(monkeypatch):
+    def fake_llama(**kwargs):
+        if kwargs.get("vocab_only"):
+            return MagicMock()
+        raise ValueError("Failed to load model from file: /tmp/bad.gguf")
+
+    monkeypatch.setattr("clichat._llama_compat.probe_llama_load_error", lambda cls, p: "unknown model architecture: 'aion'")
+    with pytest.raises(ValueError, match="unknown model architecture: 'aion'"):
+        create_llama_instance(fake_llama, {"model_path": "/tmp/bad.gguf", "n_ctx": 512})
+
+
+def test_run_agent_turn_with_tool_call_and_thinking():
+    fake_llm = MagicMock()
+    fake_llm.chat_format = "chat_template.default"
+    fake_llm.metadata = {"tokenizer.chat_template": "tools {{ enable_thinking | default(true) }}"}
+    fake_llm.tokenize.return_value = [1, 2, 3]
+    fake_llm.create_chat_completion.side_effect = [
+        iter([
+            {"choices": [{"delta": {"content": "<think>checking</think>"}}]},
+            {"choices": [{"delta": {"content": '<tool_call><function=calc><parameter=expression>6*7</parameter></function></tool_call>'}}]},
+        ]),
+        iter([
+            {"choices": [{"delta": {"content": "<think>done</think>The answer is 42."}}]},
+        ]),
+    ]
+
+    from clichat.chat import ChatSession
+    session = ChatSession.__new__(ChatSession)
+    session.llm = fake_llm
+    session.model_path = "/tmp/fake.gguf"
+    session.ctx_size = 4096
+    session.ctx_policy = "trim"
+    session.kv_type = "f16"
+    session.temperature = 0.6
+    session.top_p = 0.95
+    session.top_k = 40
+    session.min_p = 0.05
+    session.repeat_penalty = 1.1
+    session.max_tokens = 256
+    session.seed = 42
+    session.chat_format = None
+    session.system_prompt = "You are helpful."
+    session.char_prompt = None
+    session.messages = [{"role": "system", "content": "You are helpful."}]
+    session.branches = {}
+    session.current_branch = "main"
+    session._sys_support_cache = {}
+    session.last_prompt_notice = None
+    session.last_context_notice = None
+    session.last_stats = None
+    session.total_completion_tokens = 0
+    session.total_gen_time_s = 0.0
+    session.total_turns = 0
+    session.created_at = "2026-01-01T00:00:00Z"
+    session.updated_at = "2026-01-01T00:00:00Z"
+
+    approvals = []
+    res = run_agent_turn(
+        session,
+        "What is 6*7?",
+        workspace_root=Path.cwd(),
+        approval_fn=lambda n, a, s, p: approvals.append(n) or True,
+    )
+    assert approvals == ["calc"]
+    assert res["content"] == "The answer is 42."
+    assert "checking" in res["thinking"]
+
+
+def test_textual_tui_mounts_and_handles_commands(tmp_path: Path):
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fake_gguf = model_dir / "fake-model.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 32)
+
+    fake_session = MagicMock()
+    fake_session.ctx_size = 4096
+    fake_session.kv_type = "f16"
+    fake_session.last_stats = {"tokens_per_sec": 24.5}
+    fake_session.count_tokens.return_value = {"used": 100, "ctx_size": 4096}
+    fake_session.messages = []
+
+    app = ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+        initial_model=fake_gguf,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._handle_slash_command("/help")
+            app._handle_slash_command("/auto")
+            assert app.auto_approve is True
+            app._handle_slash_command("/think")
+            assert app.show_thinking is False
+            app._handle_slash_command("/sidebar")
+            assert app.query_one("#sidebar").display is False
+
+    asyncio.run(_run())

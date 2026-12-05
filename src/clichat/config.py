@@ -73,6 +73,14 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "show_speed": False,
     "markdown": False,
     "preset": None,
+    "image_output_dir": None,
+    "image_width": None,
+    "image_height": None,
+    "image_steps": 20,
+    "image_cfg_scale": None,
+    "image_sampler": "default",
+    "image_scheduler": "default",
+    "image_negative_prompt": "",
 }
 
 _KEY_ALIASES: Dict[str, str] = {
@@ -88,6 +96,11 @@ _KEY_ALIASES: Dict[str, str] = {
     "n_threads": "threads",
     "n_threads_batch": "threads_batch",
     "use_mlock": "mlock",
+    "cfg": "image_cfg_scale",
+    "cfg_scale": "image_cfg_scale",
+    "sampler": "image_sampler",
+    "scheduler": "image_scheduler",
+    "negative_prompt": "image_negative_prompt",
 }
 
 _PRESET_ALLOWED_KEYS = {
@@ -178,10 +191,10 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
     for key, val in merged_raw.items():
         if key not in DEFAULT_SETTINGS:
             continue
-        if key == "model_dir":
+        if key in ("model_dir", "image_output_dir"):
             if val is not None:
                 if not isinstance(val, str) or not val.strip():
-                    raise ValueError("Config 'model_dir' must be a non-empty string")
+                    raise ValueError(f"Config '{key}' must be a non-empty string")
                 defaults[key] = Path(val).expanduser()
         elif key in ("model", "system", "char", "chat_format", "preset"):
             if val is None:
@@ -190,7 +203,14 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
                 defaults[key] = val.strip() or None
             else:
                 raise ValueError(f"Config '{key}' must be a string")
-        elif key in ("ctx_policy", "kv_type"):
+        elif key == "image_negative_prompt":
+            if val is None:
+                defaults[key] = ""
+            elif isinstance(val, str):
+                defaults[key] = val.strip()
+            else:
+                raise ValueError("Config 'image_negative_prompt' must be a string")
+        elif key in ("ctx_policy", "kv_type", "image_sampler", "image_scheduler"):
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"Config '{key}' must be a string")
             defaults[key] = val.strip().lower()
@@ -200,10 +220,24 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
             if not isinstance(val, bool):
                 raise ValueError(f"Config '{key}' must be a boolean")
             defaults[key] = val
-        elif key in ("ctx_size", "threads", "threads_batch", "batch_size", "ubatch_size", "top_k", "seed"):
+        elif key in ("ctx_size", "threads", "threads_batch", "batch_size", "ubatch_size", "top_k", "seed", "image_steps"):
             if isinstance(val, bool) or not isinstance(val, int):
                 raise ValueError(f"Config '{key}' must be an integer")
             defaults[key] = int(val)
+        elif key in ("image_width", "image_height"):
+            if val is None:
+                defaults[key] = None
+            elif isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"Config '{key}' must be a positive integer")
+            else:
+                defaults[key] = int(val)
+        elif key == "image_cfg_scale":
+            if val is None:
+                defaults[key] = None
+            elif isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) < 0:
+                raise ValueError("Config 'image_cfg_scale' must be a non-negative number")
+            else:
+                defaults[key] = float(val)
         elif key == "max_tokens":
             if val is None:
                 defaults[key] = None
@@ -357,5 +391,13 @@ def render_default_config_toml() -> str:
         "# top_p = 0.95\n"
         "# top_k = 60\n"
         "# min_p = 0.02\n"
-        "# repeat_penalty = 1.15\n"
+        "# repeat_penalty = 1.15\n\n"
+        "# Optional image-generation GGUF defaults:\n"
+        "# image_output_dir = \"~/Pictures/clichat\"\n"
+        "# image_width = 512\n"
+        "# image_height = 512\n"
+        "image_steps = 20\n"
+        "# image_cfg_scale = 7.0\n"
+        "image_sampler = \"default\"\n"
+        "image_scheduler = \"default\"\n"
     )

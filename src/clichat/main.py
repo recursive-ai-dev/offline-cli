@@ -10,10 +10,13 @@ from llama_cpp import LlamaGrammar
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from . import __version__
+from ._atomic import atomic_write_text, get_backup_path
+from ._llama_compat import grammar_from_json_schema, grammar_from_string
 from .bench import (
     format_batch_records,
     load_batch_dataset,
@@ -34,7 +37,14 @@ from .config import (
     resolve_preset,
     resolve_runtime_settings,
 )
-from .info import extract_model_info, format_bytes, format_params, inspect_gguf
+from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS, ImageSession
+from .info import (
+    extract_model_info,
+    format_bytes,
+    format_params,
+    inspect_gguf,
+    probe_gguf_kind,
+)
 from .models import ModelManager
 from .prompts import (
     get_prompt_dir,
@@ -56,9 +66,9 @@ from .terminal import ReadlineSession, read_chat_input, stream_assistant_output
 
 app = typer.Typer(
     name="clichat",
-    help="Local LLM chat - runs GGUF models from ~/Downloads purely on CPU",
+    help="Local LLM chat & coding agent - runs GGUF models from ~/Downloads purely on CPU",
     add_completion=False,
-    no_args_is_help=True,
+    no_args_is_help=False,
 )
 
 console = Console()
@@ -74,8 +84,9 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def _root_callback(
+    ctx: typer.Context,
     version: bool = typer.Option(
         False,
         "--version",
@@ -85,7 +96,19 @@ def _root_callback(
         help="Show version and exit.",
     ),
 ) -> None:
-    """Local LLM chat CLI."""
+    """Local LLM chat & offline coding agent CLI."""
+    if ctx.invoked_subcommand is None:
+        _launch_tui(
+            ctx=ctx,
+            model=None,
+            model_dir=None,
+            workspace=None,
+            ctx_size=4096,
+            threads=0,
+            kv_type="f16",
+            auto_approve=False,
+            show_thinking=True,
+        )
 
 
 def get_model_manager(model_dir: Optional[Path] = None) -> ModelManager:
@@ -124,6 +147,21 @@ def _resolve_model_dir(
     return None
 
 
+def _model_kind_badge(model_path: Path) -> str:
+    """Return a concise Rich markup tag for non-LLM GGUFs (image/audio)."""
+    kind_info = probe_gguf_kind(model_path)
+    kind = kind_info.get("model_kind")
+    if kind == "image":
+        if kind_info.get("is_image_companion"):
+            label = escape(str(kind_info.get("image_arch") or "image component"))
+            return f" [dim]\\[{label}][/dim]"
+        arch = escape(str(kind_info.get("image_arch") or "image"))
+        return f" [magenta]\\[image: {arch}][/magenta]"
+    if kind == "audio":
+        return " [dim]\\[audio][/dim]"
+    return ""
+
+
 def _render_model_list(
     manager: ModelManager,
     models: List[Path],
@@ -144,10 +182,22 @@ def _render_model_list(
                 else m.name == active_path.name
             )
         marker = " [green](active)[/green]" if is_active else ""
+        badge = _model_kind_badge(m)
         label = escape(manager.display_name(m))
         console.print(
-            f"  [cyan]{i}.[/cyan] {label} ([green]{size_gb:.1f} GB[/green]){marker}"
+            f"  [cyan]{i}.[/cyan] {label} ([green]{size_gb:.1f} GB[/green]){badge}{marker}"
         )
+
+
+def _is_runnable_image_model(path: Path) -> bool:
+    """Return True if path is a runnable diffusion image-generation GGUF."""
+    info = probe_gguf_kind(path)
+    return info.get("model_kind") == "image" and not info.get("is_image_companion", False)
+
+
+def _is_text_llm_model(path: Path) -> bool:
+    """Return True if path appears to be a text LLM GGUF."""
+    return probe_gguf_kind(path).get("model_kind") == "text"
 
 
 def _select_initial_model(
@@ -156,6 +206,8 @@ def _select_initial_model(
     *,
     interactive: bool,
     diag_console: Optional[Console] = None,
+    prefer_kind: Optional[str] = None,
+    require_kind: Optional[str] = None,
 ) -> Path:
     """Resolve CLI model argument or prompt/default from available GGUF models."""
     diag = diag_console or console
@@ -171,6 +223,21 @@ def _select_initial_model(
         diag.print(f"[red]No GGUF models found in {escape(str(manager.model_dir))}[/red]")
         raise typer.Exit(1)
 
+    if require_kind == "image":
+        models = [m for m in models if _is_runnable_image_model(m)]
+        if not models:
+            diag.print(
+                f"[red]No image-generation GGUF models found in {escape(str(manager.model_dir))}[/red]"
+            )
+            raise typer.Exit(1)
+    elif require_kind == "text":
+        models = [m for m in models if _is_text_llm_model(m)]
+        if not models:
+            diag.print(
+                f"[red]No text LLM GGUF models found in {escape(str(manager.model_dir))}[/red]"
+            )
+            raise typer.Exit(1)
+
     if interactive:
         _render_model_list(manager, models, title="Select a model:")
         try:
@@ -184,7 +251,22 @@ def _select_initial_model(
             raise typer.Exit(0)
         return models[int(choice) - 1]
 
-    model_path = models[0]
+    if prefer_kind == "text":
+        text_models = [m for m in models if _is_text_llm_model(m)]
+        if text_models:
+            model_path = text_models[0]
+        else:
+            runnable = [
+                m
+                for m in models
+                if _is_runnable_image_model(m) or _is_text_llm_model(m)
+            ]
+            model_path = runnable[0] if runnable else models[0]
+    elif prefer_kind == "image":
+        img_models = [m for m in models if _is_runnable_image_model(m)]
+        model_path = img_models[0] if img_models else models[0]
+    else:
+        model_path = models[0]
     diag.print(f"[yellow]Using first model:[/yellow] {escape(manager.display_name(model_path))}")
     return model_path
 
@@ -267,6 +349,50 @@ def _render_model_info_panel(info: Dict[str, Any], *, show_template: bool = Fals
     params_str = format_params(info.get("n_params"))
     if info.get("size_label"):
         params_str = f"{params_str} ({info['size_label']})"
+
+    model_kind = info.get("model_kind", "text")
+    if model_kind == "image":
+        comps = info.get("image_components") or []
+        comp_label = ", ".join(comps) if comps else "unknown"
+        if info.get("is_image_companion"):
+            kind_desc = "Image Component (companion file)"
+        elif info.get("is_standalone_diffusion"):
+            kind_desc = "Image Generation (standalone UNet/DiT; needs --vae / encoders)"
+        else:
+            kind_desc = "Image Generation (full checkpoint)"
+        tensor_count = info.get("tensor_count")
+        if tensor_count:
+            params_str = f"{params_str} ({tensor_count} tensors)"
+        lines = [
+            f"[cyan]File:[/cyan] {escape(info['file_name'])} ({format_bytes(info.get('file_size_bytes'))})",
+            f"[cyan]Name:[/cyan] {escape(info['name'])}",
+            f"[cyan]Kind:[/cyan] {escape(kind_desc)}",
+            f"[cyan]Architecture:[/cyan] {escape(info['architecture'])}",
+            f"[cyan]Components:[/cyan] {escape(comp_label)}",
+            f"[cyan]Quantization:[/cyan] {escape(info['quantization'])}",
+            f"[cyan]Parameters:[/cyan] {escape(params_str)}",
+            f"[cyan]Weights Size:[/cyan] {format_bytes(info.get('model_size_bytes'))}",
+            f"[cyan]Est. Compute Scratch:[/cyan] {format_bytes(info.get('estimated_overhead_bytes'))}",
+            f"[cyan]Est. Total CPU RAM:[/cyan] {format_bytes(info.get('estimated_total_bytes'))}",
+        ]
+        console.print(Panel("\n".join(lines), title="GGUF Image Model Info", border_style="magenta"))
+        if show_template:
+            console.print("[dim]Image generation models do not use a chat template.[/dim]")
+        return
+
+    if model_kind == "audio":
+        lines = [
+            f"[cyan]File:[/cyan] {escape(info['file_name'])} ({format_bytes(info.get('file_size_bytes'))})",
+            f"[cyan]Name:[/cyan] {escape(info['name'])}",
+            "[cyan]Kind:[/cyan] Audio / Text-to-Speech (not supported for chat or image generation)",
+            f"[cyan]Architecture:[/cyan] {escape(info['architecture'])}",
+            f"[cyan]Quantization:[/cyan] {escape(info['quantization'])}",
+            f"[cyan]Parameters:[/cyan] {escape(params_str)}",
+            f"[cyan]Weights Size:[/cyan] {format_bytes(info.get('model_size_bytes'))}",
+        ]
+        console.print(Panel("\n".join(lines), title="GGUF Audio Model Info", border_style="yellow"))
+        return
+
     n_ctx_train = info.get("n_ctx_train")
     train_ctx_str = str(n_ctx_train) if n_ctx_train else "unknown"
     vocab_str = str(info["vocab_size"]) if info.get("vocab_size") else "unknown"
@@ -282,7 +408,9 @@ def _render_model_info_panel(info: Dict[str, Any], *, show_template: bool = Fals
         tpl_status = "none embedded"
 
     kv_est = format_bytes(info.get("estimated_kv_bytes"))
+    overhead_est = format_bytes(info.get("estimated_overhead_bytes"))
     total_est = format_bytes(info.get("estimated_total_bytes"))
+    fa_label = "on" if info.get("flash_attn") else "off"
 
     lines = [
         f"[cyan]File:[/cyan] {escape(info['file_name'])} ({format_bytes(info.get('file_size_bytes'))})",
@@ -296,6 +424,7 @@ def _render_model_info_panel(info: Dict[str, Any], *, show_template: bool = Fals
         f"(format: {escape(info.get('chat_format') or 'auto')})",
         f"[cyan]Weights Size:[/cyan] {format_bytes(info.get('model_size_bytes'))}",
         f"[cyan]Est. KV Cache (ctx={info['target_ctx']}, {info['kv_type']}):[/cyan] {kv_est}",
+        f"[cyan]Est. Compute + Logits (flash_attn={fa_label}):[/cyan] {overhead_est}",
         f"[cyan]Est. Total CPU RAM:[/cyan] {total_est}",
     ]
     if info.get("sliding_window"):
@@ -348,6 +477,142 @@ def _build_session_from_settings(
     except Exception as e:
         diag.print(f"[red]Failed to load model:[/red] {escape(str(e))}")
         raise typer.Exit(1)
+
+
+def _build_image_session_from_settings(
+    *,
+    model_path: Path,
+    settings: Dict[str, Any],
+    diag: Console,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    steps: Optional[int] = None,
+    cfg_scale: Optional[float] = None,
+    guidance: float = 3.5,
+    sampler: Optional[str] = None,
+    scheduler: Optional[str] = None,
+    negative_prompt: Optional[str] = None,
+    clip_skip: int = -1,
+    batch_count: int = 1,
+    strength: float = 0.75,
+    vae_tiling: bool = False,
+    mmap: bool = True,
+    vae: Optional[Path] = None,
+    clip_l: Optional[Path] = None,
+    clip_g: Optional[Path] = None,
+    t5xxl: Optional[Path] = None,
+    llm_encoder: Optional[Path] = None,
+    taesd: Optional[Path] = None,
+    lora_dir: Optional[Path] = None,
+    control_net: Optional[Path] = None,
+    upscaler: Optional[Path] = None,
+) -> ImageSession:
+    """Construct an ImageSession from resolved settings with consistent error reporting."""
+    eff_width = width if width is not None else settings.get("image_width")
+    eff_height = height if height is not None else settings.get("image_height")
+    eff_steps = steps if steps is not None else int(settings.get("image_steps", 20))
+    eff_cfg = cfg_scale if cfg_scale is not None else settings.get("image_cfg_scale")
+    eff_sampler = sampler if sampler is not None else str(settings.get("image_sampler", "default"))
+    eff_sched = scheduler if scheduler is not None else str(settings.get("image_scheduler", "default"))
+    eff_neg = (
+        negative_prompt
+        if negative_prompt is not None
+        else str(settings.get("image_negative_prompt") or "")
+    )
+    eff_out_dir = settings.get("image_output_dir")
+    try:
+        return ImageSession(
+            model_path=str(model_path),
+            threads=int(settings.get("threads", 0)),
+            width=eff_width,
+            height=eff_height,
+            steps=eff_steps,
+            cfg_scale=eff_cfg,
+            guidance=guidance,
+            sample_method=eff_sampler,
+            scheduler=eff_sched,
+            negative_prompt=eff_neg,
+            seed=int(settings.get("seed", -1)),
+            clip_skip=clip_skip,
+            batch_count=batch_count,
+            strength=strength,
+            flash_attn=bool(settings.get("flash_attn", False)),
+            vae_tiling=vae_tiling,
+            mmap=mmap,
+            vae_path=str(vae) if vae is not None else None,
+            clip_l_path=str(clip_l) if clip_l is not None else None,
+            clip_g_path=str(clip_g) if clip_g is not None else None,
+            t5xxl_path=str(t5xxl) if t5xxl is not None else None,
+            llm_path=str(llm_encoder) if llm_encoder is not None else None,
+            taesd_path=str(taesd) if taesd is not None else None,
+            lora_dir=str(lora_dir) if lora_dir is not None else None,
+            control_net_path=str(control_net) if control_net is not None else None,
+            upscaler_path=str(upscaler) if upscaler is not None else None,
+            output_dir=eff_out_dir if isinstance(eff_out_dir, Path) else None,
+        )
+    except Exception as e:
+        diag.print(f"[red]Failed to load image model:[/red] {escape(str(e))}")
+        raise typer.Exit(1)
+
+
+def _generate_image_with_feedback(
+    image_session: ImageSession,
+    prompt: str,
+    *,
+    diag: Console,
+    output_path: Optional[Path] = None,
+    init_image: Optional[Path] = None,
+    mask_image: Optional[Path] = None,
+    control_image: Optional[Path] = None,
+    control_strength: float = 0.9,
+) -> Dict[str, Any]:
+    """Run local CPU image generation with terminal progress feedback."""
+    if diag.is_terminal:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[cyan]{task.description}[/cyan]"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeElapsedColumn(),
+            console=diag,
+            transient=True,
+        ) as progress:
+            task_id = progress.add_task(
+                f"Generating {image_session.width}x{image_session.height}",
+                total=image_session.steps,
+            )
+
+            def _on_step(step: int, total_steps: int, _elapsed: float) -> None:
+                if total_steps > 0:
+                    progress.update(
+                        task_id,
+                        total=total_steps,
+                        completed=min(step, total_steps),
+                        description=f"Sampling step {step}/{total_steps}",
+                    )
+
+            return image_session.generate(
+                prompt,
+                init_image=init_image,
+                mask_image=mask_image,
+                control_image=control_image,
+                control_strength=control_strength,
+                output_path=output_path,
+                progress_callback=_on_step,
+            )
+
+    diag.print(
+        f"[dim]Generating {image_session.width}x{image_session.height} "
+        f"({image_session.steps} steps)...[/dim]"
+    )
+    return image_session.generate(
+        prompt,
+        init_image=init_image,
+        mask_image=mask_image,
+        control_image=control_image,
+        control_strength=control_strength,
+        output_path=output_path,
+    )
 
 
 _CLI_PARAM_NAMES = {
@@ -429,8 +694,7 @@ def show_config(
                 "[dim]Pass --force to overwrite with starter defaults.[/dim]"
             )
             raise typer.Exit(1)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(render_default_config_toml(), encoding="utf-8")
+        atomic_write_text(target, render_default_config_toml(), encoding="utf-8")
         console.print(f"[green]Wrote starter config to {escape(str(target))}[/green]")
         return
 
@@ -461,6 +725,9 @@ def model_info(
     ),
     ctx_size: int = typer.Option(4096, "--ctx", "-c", help="Target context size for RAM estimate"),
     kv_type: str = typer.Option("f16", "--kv-type", help="Target KV cache type (f16, q8_0, q4_0)"),
+    batch_size: int = typer.Option(512, "--batch-size", help="Target batch size for RAM estimate"),
+    ubatch_size: int = typer.Option(512, "--ubatch-size", help="Target micro-batch size for RAM estimate"),
+    flash_attn: bool = typer.Option(False, "--flash-attn/--no-flash-attn", help="Assume flash attention"),
     template: bool = typer.Option(False, "--template", help="Print embedded Jinja2 chat template"),
 ) -> None:
     """Inspect GGUF metadata, architecture, chat template, and RAM estimate."""
@@ -477,6 +744,21 @@ def model_info(
         if _is_cli_explicit(ctx, "kv_type")
         else str(cfg_defaults.get("kv_type", kv_type))
     )
+    target_batch = (
+        batch_size
+        if _is_cli_explicit(ctx, "batch_size")
+        else int(cfg_defaults.get("batch_size", batch_size))
+    )
+    target_ubatch = (
+        ubatch_size
+        if _is_cli_explicit(ctx, "ubatch_size")
+        else int(cfg_defaults.get("ubatch_size", ubatch_size))
+    )
+    target_fa: Optional[bool] = (
+        flash_attn
+        if _is_cli_explicit(ctx, "flash_attn")
+        else (bool(cfg_defaults["flash_attn"]) if "flash_attn" in cfg_defaults else None)
+    )
     effective_model = model if model is not None else cfg_defaults.get("model")
 
     manager = get_model_manager(effective_dir)
@@ -487,7 +769,14 @@ def model_info(
         diag_console=console,
     )
     try:
-        info = inspect_gguf(model_path, target_ctx=target_ctx, kv_type=target_kv)
+        info = inspect_gguf(
+            model_path,
+            target_ctx=target_ctx,
+            kv_type=target_kv,
+            batch_size=target_batch,
+            ubatch_size=target_ubatch,
+            flash_attn=target_fa,
+        )
     except Exception as e:
         console.print(f"[red]Failed to inspect GGUF:[/red] {escape(str(e))}")
         raise typer.Exit(1)
@@ -632,12 +921,18 @@ def index_command(
         manager = get_model_manager(effective_dir)
         if embed_model is not None:
             try:
-                embed_path = str(manager.resolve_model(embed_model))
+                resolved_embed = manager.resolve_model(embed_model)
             except (ValueError, FileNotFoundError) as e:
                 console.print(f"[red]{escape(str(e))}[/red]")
                 raise typer.Exit(1)
+            if not _is_text_llm_model(resolved_embed):
+                console.print(
+                    f"[red]Model '{escape(resolved_embed.name)}' is not a text GGUF and cannot compute embeddings.[/red]"
+                )
+                raise typer.Exit(1)
+            embed_path = str(resolved_embed)
         else:
-            models = manager.list_models()
+            models = [m for m in manager.list_models() if _is_text_llm_model(m)]
             if models:
                 embed_path = str(models[0])
 
@@ -699,16 +994,30 @@ def bench_command(
 
     target_paths: List[Path] = []
     if all_models:
-        target_paths = manager.list_models()
+        discovered = manager.list_models()
+        target_paths = [p for p in discovered if _is_text_llm_model(p)]
+        skipped = [p.name for p in discovered if not _is_text_llm_model(p)]
+        if skipped:
+            err_console.print(
+                f"[dim]Skipping non-LLM GGUF(s): {escape(', '.join(skipped))}[/dim]"
+            )
     elif models:
         for sel in models:
             try:
-                target_paths.append(manager.resolve_model(sel))
+                resolved_p = manager.resolve_model(sel)
             except (ValueError, FileNotFoundError) as e:
                 err_console.print(f"[red]{escape(str(e))}[/red]")
                 raise typer.Exit(1)
+            kind = probe_gguf_kind(resolved_p).get("model_kind")
+            if kind != "text":
+                err_console.print(
+                    f"[red]'{escape(resolved_p.name)}' is a {escape(str(kind))} GGUF; "
+                    "clichat bench measures LLM token throughput (use clichat imagine --stats for image models).[/red]"
+                )
+                raise typer.Exit(1)
+            target_paths.append(resolved_p)
     else:
-        available = manager.list_models()
+        available = [p for p in manager.list_models() if _is_text_llm_model(p)]
         if available:
             target_paths = [available[0]]
 
@@ -783,8 +1092,7 @@ def bench_command(
 
     if json_out is not None:
         out_path = json_out.expanduser()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        atomic_write_text(out_path, json.dumps(rows, indent=2), encoding="utf-8")
         err_console.print(f"[green]Wrote benchmark results to {escape(str(out_path))}[/green]")
 
     if had_error:
@@ -885,14 +1193,26 @@ def batch_command(
     if model:
         for sel in model:
             try:
-                target_models.append(manager.resolve_model(sel))
+                resolved_p = manager.resolve_model(sel)
             except (ValueError, FileNotFoundError) as e:
                 err_console.print(f"[red]{escape(str(e))}[/red]")
                 raise typer.Exit(1)
+            if not _is_text_llm_model(resolved_p):
+                err_console.print(
+                    f"[red]'{escape(resolved_p.name)}' is not a text LLM GGUF; cannot run batch text eval.[/red]"
+                )
+                raise typer.Exit(1)
+            target_models.append(resolved_p)
     else:
         cfg_model = resolved.get("model")
         target_models.append(
-            _select_initial_model(manager, cfg_model, interactive=False, diag_console=err_console)
+            _select_initial_model(
+                manager,
+                cfg_model,
+                interactive=False,
+                diag_console=err_console,
+                require_kind="text",
+            )
         )
 
     out_fmt = fmt.strip().lower()
@@ -920,8 +1240,7 @@ def batch_command(
 
     if output is not None:
         out_path = output.expanduser()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(serialized, encoding="utf-8")
+        atomic_write_text(out_path, serialized, encoding="utf-8")
         err_console.print(
             f"[green]Wrote {len(records)} batch records to {escape(str(out_path))}[/green]"
         )
@@ -1053,67 +1372,166 @@ def chat(
     model_selector = model if model is not None else resolved.get("model")
     model_path = _select_initial_model(manager, model_selector, interactive=True)
 
-    console.print(f"[green]Loading:[/green] {escape(manager.display_name(model_path))}")
-    chat_session = _build_session_from_settings(
-        model_path=model_path,
-        settings=resolved,
-        char_prompt=char_prompt,
-        flash_attn_override=flash_attn_override,
-        diag=console,
-    )
-    chat_session.show_speed = bool(resolved["show_speed"])
-    chat_session.active_preset = resolved.get("preset")
-    if index is not None:
-        chat_session.rag_index = index.strip()
-        chat_session.rag_enabled = True
-    chat_session.rag_top_k = max(1, rag_top_k)
-    chat_session.rag_embed_model = embed_model_path
-    chat_session.tools_enabled = bool(tools)
-    if tools_root is not None:
-        chat_session.tools_root = tools_root.expanduser().resolve()
-
-    params = chat_session.get_params()
-    fmt_label = params.get("chat_format") or "auto"
-    console.print(Panel.fit(
-        f"[bold]Chat started[/bold] — Model: {escape(model_path.name)}\n"
-        f"Context: {chat_session.ctx_size} ({chat_session.ctx_policy}) | "
-        f"KV: {chat_session.kv_type} | Threads: {chat_session.threads or 'auto'} | "
-        f"Temp: {chat_session.temperature} | Format: {escape(fmt_label)}\n"
-        f"Type [cyan]/help[/cyan] for commands, [cyan]Alt+Enter[/cyan] or [cyan]\\[/cyan] for newline, "
-        f"[cyan]//[/cyan] for literal slash, [cyan]/exit[/cyan] to quit",
-        border_style="green",
-    ))
-    if greeting_info:
-        console.print(Panel(
-            escape(greeting_info["greeting"]),
-            title=escape(greeting_info.get("name") or "Greeting"),
-            border_style="cyan",
-        ))
+    initial_kind = probe_gguf_kind(model_path)
+    if initial_kind.get("model_kind") == "audio":
+        console.print(
+            f"[red]'{escape(model_path.name)}' is an audio/TTS GGUF model, which is not supported in chat.[/red]"
+        )
+        raise typer.Exit(1)
+    if initial_kind.get("is_image_companion"):
+        console.print(
+            f"[red]'{escape(model_path.name)}' is a companion image component, not a runnable model.[/red]"
+        )
+        raise typer.Exit(1)
 
     history_file = SESSION_DIR.parent / "history"
+    state: Dict[str, Any] = {
+        "is_image": initial_kind.get("model_kind") == "image",
+        "chat_session": None,
+        "image_session": None,
+    }
+
+    def _enter_chat_session(target_path: Path, *, show_recovery: bool) -> ChatSession:
+        console.print(f"[green]Loading:[/green] {escape(manager.display_name(target_path))}")
+        cs = _build_session_from_settings(
+            model_path=target_path,
+            settings=resolved,
+            char_prompt=char_prompt,
+            flash_attn_override=flash_attn_override,
+            diag=console,
+        )
+        cs.show_speed = bool(resolved["show_speed"])
+        cs.active_preset = resolved.get("preset")
+        if index is not None:
+            cs.rag_index = index.strip()
+            cs.rag_enabled = True
+        cs.rag_top_k = max(1, rag_top_k)
+        cs.rag_embed_model = embed_model_path
+        cs.tools_enabled = bool(tools)
+        if tools_root is not None:
+            cs.tools_root = tools_root.expanduser().resolve()
+
+        params = cs.get_params()
+        fmt_label = params.get("chat_format") or "auto"
+        console.print(Panel.fit(
+            f"[bold]Chat started[/bold] — Model: {escape(target_path.name)}\n"
+            f"Context: {cs.ctx_size} ({cs.ctx_policy}) | "
+            f"KV: {cs.kv_type} | Threads: {cs.threads or 'auto'} | "
+            f"Temp: {cs.temperature} | Format: {escape(fmt_label)}\n"
+            f"Type [cyan]/help[/cyan] for commands, [cyan]Alt+Enter[/cyan] or [cyan]\\[/cyan] for newline, "
+            f"[cyan]//[/cyan] for literal slash, [cyan]/exit[/cyan] to quit",
+            border_style="green",
+        ))
+        if greeting_info and show_recovery:
+            console.print(Panel(
+                escape(greeting_info["greeting"]),
+                title=escape(greeting_info.get("name") or "Greeting"),
+                border_style="cyan",
+            ))
+        if show_recovery:
+            recovery_path = _recovery_session_path()
+            if recovery_path.is_file():
+                rec_info = inspect_session_file(recovery_path)
+                if rec_info and rec_info.get("message_count", 0) > 0:
+                    console.print(
+                        f"[yellow]Crash recovery snapshot found ({rec_info['message_count']} messages, "
+                        f"branch={escape(rec_info['current_branch'])}). "
+                        "Run [cyan]/recover[/cyan] to restore or [cyan]/recover discard[/cyan] to remove.[/yellow]"
+                    )
+        return cs
+
+    def _enter_image_session(target_path: Path) -> ImageSession:
+        console.print(f"[green]Loading image model:[/green] {escape(manager.display_name(target_path))}")
+        img_sess = _build_image_session_from_settings(
+            model_path=target_path,
+            settings=resolved,
+            diag=console,
+        )
+        p = img_sess.get_params()
+        console.print(Panel.fit(
+            f"[bold]Image generation mode[/bold] — Model: {escape(target_path.name)} "
+            f"({escape(p['image_arch'])})\n"
+            f"Size: {p['width']}x{p['height']} | Steps: {p['steps']} | CFG: {p['cfg_scale']} | "
+            f"Sampler: {escape(p['sample_method'])} | Threads: {p['threads'] or 'auto'} | "
+            f"Output: {escape(p['output_dir'])}\n"
+            f"Enter a prompt to generate an image locally, [cyan]/help[/cyan] for commands, "
+            f"[cyan]/model[/cyan] to switch, [cyan]/exit[/cyan] to quit",
+            border_style="magenta",
+        ))
+        return img_sess
+
+    if state["is_image"]:
+        state["image_session"] = _enter_image_session(model_path)
+    else:
+        state["chat_session"] = _enter_chat_session(model_path, show_recovery=True)
+
     with ReadlineSession(
         history_file=history_file,
         model_dir_getter=lambda: manager.model_dir,
         session_dir_getter=lambda: SESSION_DIR,
         presets_getter=lambda: config.get("presets", {}).keys(),
-        branches_getter=lambda: chat_session.branches.keys(),
+        branches_getter=lambda: (
+            state["chat_session"].branches.keys() if state["chat_session"] is not None else ()
+        ),
         prompt_dir_getter=lambda: get_prompt_dir(),
+        image_mode_getter=lambda: bool(state["is_image"]),
     ):
-        with chat_session:
+        try:
             while True:
-                try:
-                    user_input = read_chat_input(console)
-                except (KeyboardInterrupt, EOFError):
-                    console.print("\n[yellow]Goodbye![/yellow]")
-                    break
+                if state["is_image"]:
+                    img_sess = state["image_session"]
+                    assert img_sess is not None
+                    try:
+                        user_input = read_chat_input(console, prompt_label="Prompt")
+                    except (KeyboardInterrupt, EOFError):
+                        console.print("\n[yellow]Goodbye![/yellow]")
+                        break
 
-                if _dispatch_user_input(
-                    chat_session,
-                    user_input,
-                    model_dir=manager.model_dir,
-                    presets=config.get("presets"),
-                ):
-                    break
+                    should_exit, switch_path = _dispatch_image_input(
+                        img_sess,
+                        user_input,
+                        model_dir=manager.model_dir,
+                    )
+                    if should_exit:
+                        break
+                    if switch_path is not None:
+                        img_sess.close()
+                        state["image_session"] = None
+                        state["is_image"] = False
+                        state["chat_session"] = _enter_chat_session(switch_path, show_recovery=False)
+                else:
+                    chat_sess = state["chat_session"]
+                    assert chat_sess is not None
+                    try:
+                        user_input = read_chat_input(console)
+                    except (KeyboardInterrupt, EOFError):
+                        _clear_crash_recovery_checkpoint()
+                        console.print("\n[yellow]Goodbye![/yellow]")
+                        break
+
+                    if _dispatch_user_input(
+                        chat_sess,
+                        user_input,
+                        model_dir=manager.model_dir,
+                        presets=config.get("presets"),
+                    ):
+                        _clear_crash_recovery_checkpoint()
+                        break
+                    switch_path = getattr(chat_sess, "_pending_model_switch", None)
+                    if switch_path is not None:
+                        chat_sess._pending_model_switch = None
+                        _clear_crash_recovery_checkpoint()
+                        chat_sess.close()
+                        state["chat_session"] = None
+                        state["is_image"] = True
+                        state["image_session"] = _enter_image_session(Path(switch_path))
+                        continue
+                    _update_crash_recovery_checkpoint(chat_sess)
+        finally:
+            if state["chat_session"] is not None:
+                state["chat_session"].close()
+            if state["image_session"] is not None:
+                state["image_session"].close()
 
 
 def _assemble_ask_prompt(
@@ -1191,7 +1609,7 @@ def _resolve_ask_constraints(
             raise typer.Exit(1)
         try:
             grammar_text = expanded.read_text(encoding="utf-8")
-            return None, LlamaGrammar.from_string(grammar_text, verbose=False)
+            return None, grammar_from_string(LlamaGrammar, grammar_text)
         except Exception as e:
             diag.print(f"[red]Invalid GBNF grammar:[/red] {escape(str(e))}")
             raise typer.Exit(1)
@@ -1203,7 +1621,7 @@ def _resolve_ask_constraints(
             raise typer.Exit(1)
         try:
             schema_text = expanded.read_text(encoding="utf-8")
-            return None, LlamaGrammar.from_json_schema(schema_text, verbose=False)
+            return None, grammar_from_json_schema(LlamaGrammar, schema_text)
         except Exception as e:
             diag.print(f"[red]Invalid JSON schema:[/red] {escape(str(e))}")
             raise typer.Exit(1)
@@ -1290,6 +1708,9 @@ def ask(
     tools_root: Optional[Path] = typer.Option(
         None, "--tools-root", help="Workspace root directory for sandboxed local tools"
     ),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Output image path/dir (when using an image-gen GGUF)"
+    ),
 ) -> None:
     """Single-shot prompt (non-interactive, Unix pipe friendly)."""
     resolved, config, flash_attn_override = _resolve_cli_settings(
@@ -1355,16 +1776,68 @@ def ask(
     )
     model_selector = model if model is not None else resolved.get("model")
     model_path = _select_initial_model(
-        manager, model_selector, interactive=False, diag_console=err_console
+        manager,
+        model_selector,
+        interactive=False,
+        diag_console=err_console,
+        prefer_kind="text",
     )
+
+    kind_info = probe_gguf_kind(model_path)
+    if kind_info.get("model_kind") == "audio":
+        err_console.print(
+            f"[red]'{escape(model_path.name)}' is an audio/TTS GGUF model, which is not supported by ask.[/red]"
+        )
+        raise typer.Exit(1)
+    if kind_info.get("is_image_companion"):
+        err_console.print(
+            f"[red]'{escape(model_path.name)}' is a companion image component, not a runnable model.[/red]"
+        )
+        raise typer.Exit(1)
+    if kind_info.get("model_kind") == "image":
+        if json_mode or grammar is not None or json_schema is not None or tools or index is not None:
+            err_console.print(
+                "[red]--json, --grammar, --json-schema, --tools, and --index only apply to text LLM models.[/red]"
+            )
+            raise typer.Exit(1)
+        img_prompt = f"{char_prompt}, {full_prompt}" if char_prompt else full_prompt
+        img_session = _build_image_session_from_settings(
+            model_path=model_path,
+            settings=resolved,
+            diag=err_console,
+        )
+        try:
+            with img_session:
+                res = _generate_image_with_feedback(
+                    img_session,
+                    img_prompt,
+                    diag=err_console,
+                    output_path=output,
+                )
+            for out_p in res["output_paths"]:
+                typer.echo(out_p)
+            if stats:
+                err_console.print(
+                    f"[dim]({res['width']}x{res['height']} | {res['steps']} steps | "
+                    f"seed={res['seed']} | total {res['gen_time_s']:.2f}s)[/dim]"
+                )
+        except KeyboardInterrupt:
+            err_console.print("\n[yellow]Interrupted[/yellow]")
+            raise typer.Exit(130)
+        except Exception as e:
+            err_console.print(f"[red]Error:[/red] {escape(str(e))}")
+            raise typer.Exit(1)
+        return
 
     if index is not None:
         try:
+            rag_query_text = prompt.strip() if (prompt and prompt.strip()) else full_prompt[:1000]
             rag_hit = query_index(
                 index,
-                full_prompt,
+                rag_query_text,
                 top_k=max(1, rag_top_k),
-                embed_model_path=embed_model_path or str(model_path),
+                embed_model_path=embed_model_path,
+                fallback_embed_model_path=str(model_path),
             )
             rag_results = rag_hit.get("results", [])
             if rag_results:
@@ -1426,6 +1899,205 @@ def ask(
         raise typer.Exit(1)
 
 
+@app.command("imagine")
+def imagine_command(
+    ctx: typer.Context,
+    prompt: Optional[str] = typer.Argument(
+        None, help="Text prompt for image generation (or pipe via stdin)"
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Image-gen GGUF model filename, path, or list index"
+    ),
+    model_dir: Optional[Path] = typer.Option(
+        None, "--model-dir", envvar="CLICHAT_MODEL_DIR", help="Directory containing GGUF models"
+    ),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Output image file path or directory"
+    ),
+    negative: str = typer.Option(
+        "", "--negative", "--neg", "-n", help="Negative prompt"
+    ),
+    width: Optional[int] = typer.Option(
+        None, "--width", "-W", help="Image width in pixels (default: 512 for SD1/2, 1024 for SDXL/FLUX)"
+    ),
+    height: Optional[int] = typer.Option(
+        None, "--height", "-H", help="Image height in pixels (default: 512 for SD1/2, 1024 for SDXL/FLUX)"
+    ),
+    steps: int = typer.Option(20, "--steps", help="Number of sampling steps"),
+    cfg_scale: Optional[float] = typer.Option(
+        None, "--cfg-scale", "--cfg", help="Classifier-free guidance scale"
+    ),
+    guidance: float = typer.Option(
+        3.5, "--guidance", help="Distilled guidance scale (for FLUX/DiT models)"
+    ),
+    sampler: str = typer.Option(
+        "default", "--sampler", help="Sampling method (default, euler, euler_a, dpm++2m, lcm, ...)"
+    ),
+    scheduler: str = typer.Option(
+        "default", "--scheduler", help="Sigma scheduler (default, discrete, karras, simple, lcm, ...)"
+    ),
+    seed: int = typer.Option(-1, "--seed", help="Random seed (-1 = random)"),
+    batch_count: int = typer.Option(
+        1, "--batch-count", "--count", help="Number of images to generate"
+    ),
+    threads: int = typer.Option(0, "--threads", "-t", help="CPU threads (0 = auto)"),
+    clip_skip: int = typer.Option(-1, "--clip-skip", help="CLIP layers to skip (-1 = model default)"),
+    init_image: Optional[Path] = typer.Option(
+        None, "--init-image", help="Input image path for img2img or inpainting"
+    ),
+    mask_image: Optional[Path] = typer.Option(
+        None, "--mask-image", help="Mask image path for inpainting (with --init-image)"
+    ),
+    strength: float = typer.Option(
+        0.75, "--strength", help="Denoising strength for img2img (0.0-1.0)"
+    ),
+    vae: Optional[Path] = typer.Option(
+        None, "--vae", help="Local VAE path (for standalone UNet/DiT GGUFs)"
+    ),
+    clip_l: Optional[Path] = typer.Option(
+        None, "--clip-l", help="Local CLIP-L text encoder path"
+    ),
+    clip_g: Optional[Path] = typer.Option(
+        None, "--clip-g", help="Local CLIP-G text encoder path"
+    ),
+    t5xxl: Optional[Path] = typer.Option(
+        None, "--t5xxl", help="Local T5-XXL text encoder path"
+    ),
+    llm_encoder: Optional[Path] = typer.Option(
+        None, "--llm-encoder", help="Local LLM text encoder path"
+    ),
+    taesd: Optional[Path] = typer.Option(
+        None, "--taesd", help="Local TAESD tiny autoencoder path"
+    ),
+    lora_dir: Optional[Path] = typer.Option(
+        None, "--lora-dir", help="Local directory containing LoRA weights"
+    ),
+    control_net: Optional[Path] = typer.Option(
+        None, "--control-net", help="Local ControlNet model path"
+    ),
+    control_image: Optional[Path] = typer.Option(
+        None, "--control-image", help="Control conditioning image path"
+    ),
+    control_strength: float = typer.Option(0.9, "--control-strength", help="ControlNet strength"),
+    upscaler: Optional[Path] = typer.Option(
+        None, "--upscaler", help="Local ESRGAN upscaler path"
+    ),
+    flash_attn: bool = typer.Option(
+        False, "--flash-attn/--no-flash-attn", help="Enable flash attention"
+    ),
+    vae_tiling: bool = typer.Option(
+        False, "--vae-tiling/--no-vae-tiling", help="Enable tiled VAE decoding"
+    ),
+    mmap: bool = typer.Option(True, "--mmap/--no-mmap", help="Memory-map GGUF model weights"),
+    stats: bool = typer.Option(False, "--stats", help="Print generation timing and seed to stderr"),
+) -> None:
+    """Generate images locally on CPU from an image-generation GGUF (zero networking)."""
+    resolved, config, _ = _resolve_cli_settings(
+        ctx,
+        raw_values={
+            "model": model,
+            "threads": threads,
+            "seed": seed,
+            "flash_attn": flash_attn,
+        },
+        diag=err_console,
+    )
+    full_prompt = _assemble_ask_prompt(prompt, None, err_console, allow_stdin=True)
+
+    effective_dir = _resolve_model_dir(model_dir, ctx, config)
+    manager = get_model_manager(effective_dir)
+    model_selector = model if model is not None else resolved.get("model")
+    if model_selector is not None and model is None:
+        # Don't accidentally force a configured default text LLM when running `imagine` without -m.
+        try:
+            cand = manager.resolve_model(str(model_selector))
+            if not _is_runnable_image_model(cand):
+                model_selector = None
+        except Exception:
+            model_selector = None
+
+    model_path = _select_initial_model(
+        manager,
+        model_selector,
+        interactive=False,
+        diag_console=err_console,
+        require_kind="image",
+    )
+    kind_info = probe_gguf_kind(model_path)
+    if kind_info.get("model_kind") != "image":
+        err_console.print(
+            f"[red]'{escape(model_path.name)}' is a {escape(str(kind_info.get('model_kind')))} GGUF, "
+            "not an image-generation model. Use clichat ask or chat instead.[/red]"
+        )
+        raise typer.Exit(1)
+    if kind_info.get("is_image_companion"):
+        err_console.print(
+            f"[red]'{escape(model_path.name)}' is a companion image component, not a runnable diffusion model.[/red]"
+        )
+        raise typer.Exit(1)
+
+    eff_width = width if _is_cli_explicit(ctx, "width") else resolved.get("image_width")
+    eff_height = height if _is_cli_explicit(ctx, "height") else resolved.get("image_height")
+    eff_steps = steps if _is_cli_explicit(ctx, "steps") else int(resolved.get("image_steps", steps))
+    eff_cfg = cfg_scale if _is_cli_explicit(ctx, "cfg_scale") else resolved.get("image_cfg_scale")
+    eff_sampler = sampler if _is_cli_explicit(ctx, "sampler") else str(resolved.get("image_sampler", sampler))
+    eff_sched = scheduler if _is_cli_explicit(ctx, "scheduler") else str(resolved.get("image_scheduler", scheduler))
+    eff_neg = negative if _is_cli_explicit(ctx, "negative") else str(resolved.get("image_negative_prompt") or "")
+
+    img_session = _build_image_session_from_settings(
+        model_path=model_path,
+        settings=resolved,
+        diag=err_console,
+        width=eff_width,
+        height=eff_height,
+        steps=eff_steps,
+        cfg_scale=eff_cfg,
+        guidance=guidance,
+        sampler=eff_sampler,
+        scheduler=eff_sched,
+        negative_prompt=eff_neg,
+        clip_skip=clip_skip,
+        batch_count=batch_count,
+        strength=strength,
+        vae_tiling=vae_tiling,
+        mmap=mmap,
+        vae=vae,
+        clip_l=clip_l,
+        clip_g=clip_g,
+        t5xxl=t5xxl,
+        llm_encoder=llm_encoder,
+        taesd=taesd,
+        lora_dir=lora_dir,
+        control_net=control_net,
+        upscaler=upscaler,
+    )
+    try:
+        with img_session:
+            res = _generate_image_with_feedback(
+                img_session,
+                full_prompt,
+                diag=err_console,
+                output_path=output,
+                init_image=init_image,
+                mask_image=mask_image,
+                control_image=control_image,
+                control_strength=control_strength,
+            )
+        for out_p in res["output_paths"]:
+            typer.echo(out_p)
+        if stats:
+            err_console.print(
+                f"[dim]({res['width']}x{res['height']} | {res['steps']} steps | "
+                f"seed={res['seed']} | total {res['gen_time_s']:.2f}s)[/dim]"
+            )
+    except KeyboardInterrupt:
+        err_console.print("\n[yellow]Interrupted[/yellow]")
+        raise typer.Exit(130)
+    except Exception as e:
+        err_console.print(f"[red]Error:[/red] {escape(str(e))}")
+        raise typer.Exit(1)
+
+
 def _send_chat_message(session: ChatSession, raw_text: str) -> None:
     """Expand inline @file references and queued /attach files, then stream chat turn."""
     pending_before = list(getattr(session, "pending_attachments", []))
@@ -1453,6 +2125,7 @@ def _send_chat_message(session: ChatSession, raw_text: str) -> None:
                 approval_fn=_make_tool_approval_fn(console),
                 tools_root=session.tools_root,
                 on_tool_result=_make_tool_result_printer(console),
+                rag_query=raw_text,
             )
             if reply:
                 stream_assistant_output(console, [reply], markdown=session.markdown)
@@ -1467,18 +2140,20 @@ def _send_chat_message(session: ChatSession, raw_text: str) -> None:
         except Exception as e:
             console.print(f"\n[red]Error:[/red] {escape(str(e))}")
     else:
-        _stream_response(session, session.stream_chat(final_text))
+        _stream_response(session, session.stream_chat(final_text, rag_query=raw_text))
     # Restore queued attachments if turn failed/overflowed before anything committed.
     if pending_before and len(session.messages) <= msg_count_before and hasattr(session, "pending_attachments"):
         session.pending_attachments = pending_before
 
 
 def _print_turn_notices(session: ChatSession) -> None:
-    """Print RAG citations, context trimming notice, and speed stats after a turn."""
+    """Print RAG citations, prompt/context notices, and speed stats after a turn."""
     rag_sources = getattr(session, "last_rag_sources", None) or []
     if rag_sources and session.rag_index:
         cites = ", ".join(r["citation"] for r in rag_sources)
         console.print(f"[dim]RAG ({escape(session.rag_index)}): {escape(cites)}[/dim]")
+    if getattr(session, "last_prompt_notice", None):
+        console.print(f"[dim]{escape(session.last_prompt_notice)}[/dim]")
     if session.last_context_notice:
         console.print(f"[dim]{escape(session.last_context_notice)}[/dim]")
     if session.show_speed and session.last_stats:
@@ -1644,6 +2319,9 @@ def _handle_command(
     if cmd_name == "load":
         _handle_load(session, cmd_args, model_dir=model_dir)
         return False
+    if cmd_name == "recover":
+        _handle_recover(session, cmd_args, model_dir=model_dir)
+        return False
     if cmd_name in ("speed", "stats"):
         _handle_speed(session, cmd_args, toggle_when_empty=(cmd_name == "speed"))
         return False
@@ -1698,7 +2376,8 @@ def _show_help() -> None:
         "[bold]Sessions:[/bold]\n"
         "  [cyan]/tag \\[tags...|clear][/cyan]   View or update session tags\n"
         "  [cyan]/save <name|path>[/cyan]       Save session JSON (or export .md transcript)\n"
-        "  [cyan]/load \\[name|search <q>][/cyan] List, search/filter, or load saved sessions",
+        "  [cyan]/load \\[name|search <q>][/cyan] List, search/filter, or load saved sessions\n"
+        "  [cyan]/recover \\[discard][/cyan]     Restore or discard crash-recovery snapshot",
         title="Help",
         border_style="blue",
     ))
@@ -2018,6 +2697,9 @@ def _handle_info(
             Path(session.model_path),
             target_ctx=session.ctx_size,
             kv_type=session.kv_type,
+            batch_size=session.batch_size,
+            ubatch_size=session.ubatch_size,
+            flash_attn=session.flash_attn,
         )
         _render_model_info_panel(info, show_template=show_tpl)
         return
@@ -2030,7 +2712,14 @@ def _handle_info(
         return
 
     try:
-        info = inspect_gguf(target_path, target_ctx=session.ctx_size, kv_type=session.kv_type)
+        info = inspect_gguf(
+            target_path,
+            target_ctx=session.ctx_size,
+            kv_type=session.kv_type,
+            batch_size=session.batch_size,
+            ubatch_size=session.ubatch_size,
+            flash_attn=session.flash_attn,
+        )
     except Exception as e:
         console.print(f"[red]Failed to inspect model:[/red] {escape(str(e))}")
         return
@@ -2656,6 +3345,24 @@ def _handle_model(
         console.print(f"[yellow]Already using {escape(target_path.name)}[/yellow]")
         return
 
+    target_kind = probe_gguf_kind(target_path)
+    if target_kind.get("model_kind") == "audio":
+        console.print(
+            f"[red]'{escape(target_path.name)}' is an audio/TTS model, which is not supported in chat.[/red]"
+        )
+        return
+    if target_kind.get("is_image_companion"):
+        console.print(
+            f"[red]'{escape(target_path.name)}' is a companion image component, not runnable directly.[/red]"
+        )
+        return
+    if target_kind.get("model_kind") == "image":
+        session._pending_model_switch = target_path  # type: ignore[attr-defined]
+        console.print(
+            f"[yellow]Switching to image generation mode ({escape(target_path.name)})...[/yellow]"
+        )
+        return
+
     console.print(
         f"[yellow]Switching model to {escape(target_path.name)} "
         f"(ctx={session.ctx_size})...[/yellow]"
@@ -2675,6 +3382,352 @@ def _handle_model(
         return
 
     console.print(f"[green]Loaded model: {escape(target_path.name)}[/green]")
+
+
+def _show_image_help() -> None:
+    """Show help panel for interactive image generation mode."""
+    console.print(Panel(
+        "[bold]Image Generation Mode:[/bold]\n"
+        "  [cyan]<prompt>[/cyan]               Generate image(s) from text prompt\n"
+        "  [cyan]//text[/cyan]                 Use a literal prompt starting with /\n"
+        "  [cyan]/regen, /retry[/cyan]         Re-generate the last prompt\n"
+        "  [cyan]/history \\[n][/cyan]          Show generated images in this session\n\n"
+        "[bold]Parameters:[/bold]\n"
+        "  [cyan]/neg \\[text|clear][/cyan]     View, set, or clear negative prompt\n"
+        "  [cyan]/size \\[WxH][/cyan]           View or set image resolution (e.g. 512x512)\n"
+        "  [cyan]/steps \\[n][/cyan]            View or set sampling steps\n"
+        "  [cyan]/cfg \\[scale][/cyan]          View or set CFG scale\n"
+        "  [cyan]/sampler \\[name][/cyan]       List or set sampling method\n"
+        "  [cyan]/scheduler \\[name][/cyan]     List or set sigma scheduler\n"
+        "  [cyan]/seed \\[n][/cyan]             View or set seed (-1 = random)\n"
+        "  [cyan]/output \\[dir][/cyan]         View or set output directory\n"
+        "  [cyan]/set <param> <val>[/cyan]     Set width, height, steps, cfg, guidance, threads, batch_count...\n"
+        "  [cyan]/params[/cyan]                Show current image generation parameters\n\n"
+        "[bold]Models & Exit:[/bold]\n"
+        "  [cyan]/model \\[num|name][/cyan]     List models or switch model (supports LLM <-> image)\n"
+        "  [cyan]/info \\[model][/cyan]         Inspect GGUF metadata & RAM estimate\n"
+        "  [cyan]/exit, /quit, /q[/cyan]       Exit",
+        title="Image Mode Help",
+        border_style="magenta",
+    ))
+
+
+def _show_image_params(session: ImageSession) -> None:
+    """Render active ImageSession parameters."""
+    p = session.get_params()
+    neg_display = escape(p["negative_prompt"]) if p["negative_prompt"] else "(none)"
+    threads_display = str(p["threads"]) if p["threads"] else "auto"
+    console.print(Panel(
+        f"[cyan]Model:[/cyan] {escape(p['model'])} ({escape(p['image_arch'])})\n"
+        f"[cyan]Size:[/cyan] {p['width']}x{p['height']}\n"
+        f"[cyan]Steps:[/cyan] {p['steps']}\n"
+        f"[cyan]CFG Scale / Guidance:[/cyan] {p['cfg_scale']} / {p['guidance']}\n"
+        f"[cyan]Sampler / Scheduler:[/cyan] {escape(p['sample_method'])} / {escape(p['scheduler'])}\n"
+        f"[cyan]Seed / Batch Count:[/cyan] {p['seed']} / {p['batch_count']}\n"
+        f"[cyan]Strength / CLIP Skip:[/cyan] {p['strength']} / {p['clip_skip']}\n"
+        f"[cyan]Threads / FlashAttn / VAE Tiling:[/cyan] {threads_display} / "
+        f"{'on' if p['flash_attn'] else 'off'} / {'on' if p['vae_tiling'] else 'off'}\n"
+        f"[cyan]Output Dir:[/cyan] {escape(p['output_dir'])}\n"
+        f"[cyan]Negative Prompt:[/cyan] {neg_display}",
+        title="Image Generation Parameters",
+        border_style="magenta",
+    ))
+
+
+def _run_image_prompt(session: ImageSession, prompt_text: str) -> None:
+    """Run local CPU image generation for a prompt and print saved paths."""
+    try:
+        res = _generate_image_with_feedback(session, prompt_text, diag=console)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted[/yellow]")
+        return
+    except Exception as e:
+        console.print(f"[red]Generation failed:[/red] {escape(str(e))}")
+        return
+
+    for out_p in res["output_paths"]:
+        console.print(f"[green]Saved:[/green] {escape(out_p)}")
+    console.print(
+        f"[dim]({res['width']}x{res['height']} | {res['steps']} steps | "
+        f"seed={res['seed']} | {res['gen_time_s']:.2f}s)[/dim]"
+    )
+
+
+def _handle_image_set(session: ImageSession, args: str) -> None:
+    """Handle /set <param> <value> inside ImageSession mode."""
+    parts = args.split(None, 1)
+    if len(parts) != 2:
+        console.print("[red]Usage: /set <param> <value>[/red]")
+        return
+    param = parts[0].lower().replace("-", "_")
+    val_str = parts[1].strip()
+    try:
+        if param == "width":
+            applied = session.set_width(int(val_str))
+        elif param == "height":
+            applied = session.set_height(int(val_str))
+        elif param == "steps":
+            applied = session.set_steps(int(val_str))
+        elif param in ("cfg", "cfg_scale"):
+            applied = session.set_cfg_scale(float(val_str))
+        elif param == "guidance":
+            applied = session.set_guidance(float(val_str))
+        elif param in ("sampler", "sample_method"):
+            applied = session.set_sampler(val_str)
+        elif param == "scheduler":
+            applied = session.set_scheduler(val_str)
+        elif param == "seed":
+            applied = session.set_seed(int(val_str))
+        elif param in ("threads", "t"):
+            applied = session.set_threads(int(val_str))
+        elif param == "strength":
+            applied = session.set_strength(float(val_str))
+        elif param == "clip_skip":
+            applied = session.set_clip_skip(int(val_str))
+        elif param in ("batch_count", "count"):
+            applied = session.set_batch_count(int(val_str))
+        elif param == "vae_tiling":
+            session.vae_tiling = _parse_bool_toggle(val_str)
+            applied = "on" if session.vae_tiling else "off"
+        elif param in ("negative", "neg", "negative_prompt"):
+            applied = session.set_negative_prompt(val_str)
+        else:
+            console.print(f"[red]Unknown image parameter: {escape(param)}[/red]")
+            return
+        console.print(f"[green]Set {escape(param)} = {escape(str(applied))}[/green]")
+    except ValueError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+
+
+def _handle_image_command(
+    session: ImageSession,
+    user_input: str,
+    *,
+    model_dir: Optional[Path] = None,
+) -> tuple[bool, Optional[Path]]:
+    """Handle slash commands in ImageSession mode. Returns (should_exit, switch_to_text_model)."""
+    raw = user_input.strip()[1:].strip()
+    if not raw:
+        console.print("[red]Unknown command: /[/red]")
+        console.print("Type [cyan]/help[/cyan] for available commands")
+        return False, None
+
+    parts = raw.split(None, 1)
+    cmd = parts[0].lower()
+    args = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("exit", "quit", "q"):
+        console.print("[yellow]Goodbye![/yellow]")
+        return True, None
+    if cmd in ("help", "h"):
+        _show_image_help()
+        return False, None
+    if cmd == "params":
+        _show_image_params(session)
+        return False, None
+    if cmd == "set":
+        _handle_image_set(session, args)
+        return False, None
+    if cmd in ("neg", "negative"):
+        if not args:
+            console.print(
+                f"[cyan]Negative prompt:[/cyan] {escape(session.negative_prompt) if session.negative_prompt else '(none)'}"
+            )
+            return False, None
+        if args.lower() in ("clear", "none", "off", "reset"):
+            session.set_negative_prompt("")
+            console.print("[green]Negative prompt cleared[/green]")
+            return False, None
+        session.set_negative_prompt(args)
+        console.print(f"[green]Negative prompt set:[/green] {escape(session.negative_prompt)}")
+        return False, None
+    if cmd == "size":
+        if not args:
+            console.print(f"[cyan]Size:[/cyan] {session.width}x{session.height}")
+            return False, None
+        try:
+            w, h = session.set_size(args)
+            console.print(f"[green]Set size = {w}x{h}[/green]")
+        except ValueError as e:
+            console.print(f"[red]{escape(str(e))}[/red]")
+        return False, None
+    if cmd == "steps":
+        if not args:
+            console.print(f"[cyan]Steps:[/cyan] {session.steps}")
+            return False, None
+        try:
+            val = session.set_steps(int(args))
+            console.print(f"[green]Set steps = {val}[/green]")
+        except ValueError as e:
+            console.print(f"[red]{escape(str(e))}[/red]")
+        return False, None
+    if cmd in ("cfg", "cfg-scale", "cfg_scale"):
+        if not args:
+            console.print(f"[cyan]CFG scale:[/cyan] {session.cfg_scale}")
+            return False, None
+        try:
+            val = session.set_cfg_scale(float(args))
+            console.print(f"[green]Set cfg_scale = {val}[/green]")
+        except ValueError as e:
+            console.print(f"[red]{escape(str(e))}[/red]")
+        return False, None
+    if cmd == "sampler":
+        if not args:
+            console.print(
+                f"[cyan]Sampler:[/cyan] {escape(session.sample_method)}\n"
+                f"[dim]Available: {', '.join(IMAGE_SAMPLERS)}[/dim]"
+            )
+            return False, None
+        try:
+            val = session.set_sampler(args)
+            console.print(f"[green]Set sampler = {escape(val)}[/green]")
+        except ValueError as e:
+            console.print(f"[red]{escape(str(e))}[/red]")
+        return False, None
+    if cmd == "scheduler":
+        if not args:
+            console.print(
+                f"[cyan]Scheduler:[/cyan] {escape(session.scheduler)}\n"
+                f"[dim]Available: {', '.join(IMAGE_SCHEDULERS)}[/dim]"
+            )
+            return False, None
+        try:
+            val = session.set_scheduler(args)
+            console.print(f"[green]Set scheduler = {escape(val)}[/green]")
+        except ValueError as e:
+            console.print(f"[red]{escape(str(e))}[/red]")
+        return False, None
+    if cmd == "seed":
+        if not args:
+            console.print(f"[cyan]Seed:[/cyan] {session.seed}")
+            return False, None
+        try:
+            val = session.set_seed(int(args))
+            console.print(f"[green]Set seed = {val}[/green]")
+        except ValueError:
+            console.print("[red]Usage: /seed <integer> (-1 for random)[/red]")
+        return False, None
+    if cmd in ("output", "out"):
+        if not args:
+            console.print(f"[cyan]Output directory:[/cyan] {escape(str(session.output_dir))}")
+            return False, None
+        out_dir = Path(args).expanduser()
+        if out_dir.exists() and not out_dir.is_dir():
+            console.print(f"[red]Not a directory:[/red] {escape(str(out_dir))}")
+            return False, None
+        session.output_dir = out_dir
+        console.print(f"[green]Output directory set to {escape(str(out_dir))}[/green]")
+        return False, None
+    if cmd in ("history", "hist"):
+        if not session.history:
+            console.print("[yellow]No images generated yet[/yellow]")
+            return False, None
+        items = session.history
+        if args:
+            if not args.isdigit() or int(args) <= 0:
+                console.print("[red]Usage: /history [positive_count][/red]")
+                return False, None
+            items = items[-int(args) :]
+        lines = []
+        start_i = len(session.history) - len(items) + 1
+        for idx, rec in enumerate(items, start_i):
+            paths_str = ", ".join(escape(p) for p in rec["output_paths"])
+            lines.append(
+                f"[dim]\\[{idx}][/dim] [cyan]{escape(rec['prompt'])}[/cyan] "
+                f"[dim]({rec['width']}x{rec['height']}, steps={rec['steps']}, "
+                f"seed={rec['seed']}, {rec['gen_time_s']:.2f}s)[/dim]\n  -> {paths_str}"
+            )
+        console.print(Panel("\n".join(lines), title="Generated Images", border_style="magenta"))
+        return False, None
+    if cmd in ("regen", "retry"):
+        if not session.last_prompt:
+            console.print("[yellow]No previous prompt to regenerate[/yellow]")
+            return False, None
+        _run_image_prompt(session, session.last_prompt)
+        return False, None
+    if cmd == "info":
+        target_p = Path(session.model_path)
+        if args:
+            manager = get_model_manager(model_dir)
+            try:
+                target_p = manager.resolve_model(args)
+            except (ValueError, FileNotFoundError) as e:
+                console.print(f"[red]{escape(str(e))}[/red]")
+                return False, None
+        try:
+            _render_model_info_panel(inspect_gguf(target_p))
+        except Exception as e:
+            console.print(f"[red]Failed to inspect model:[/red] {escape(str(e))}")
+        return False, None
+    if cmd in ("model", "m"):
+        manager = get_model_manager(model_dir)
+        models = manager.list_models()
+        if not args:
+            if not models:
+                console.print(f"[red]No GGUF models found in {escape(str(manager.model_dir))}[/red]")
+                return False, None
+            _render_model_list(
+                manager,
+                models,
+                title="Available Models",
+                active_path=Path(session.model_path),
+            )
+            console.print("[dim]Usage: /model <number|filename|path>[/dim]")
+            return False, None
+        try:
+            target_path = manager.resolve_model(args, models)
+        except (ValueError, FileNotFoundError) as e:
+            console.print(f"[red]{escape(str(e))}[/red]")
+            return False, None
+        if str(target_path) == session.model_path:
+            console.print(f"[yellow]Already using {escape(target_path.name)}[/yellow]")
+            return False, None
+
+        target_kind = probe_gguf_kind(target_path)
+        if target_kind.get("model_kind") == "audio":
+            console.print(
+                f"[red]'{escape(target_path.name)}' is an audio/TTS model, not supported here.[/red]"
+            )
+            return False, None
+        if target_kind.get("is_image_companion"):
+            console.print(
+                f"[red]'{escape(target_path.name)}' is a companion image component, not runnable.[/red]"
+            )
+            return False, None
+        if target_kind.get("model_kind") != "image":
+            return False, target_path
+
+        console.print(f"[yellow]Switching image model to {escape(target_path.name)}...[/yellow]")
+        try:
+            session.set_model(str(target_path))
+        except Exception as e:
+            console.print(f"[red]Failed to load model:[/red] {escape(str(e))}")
+            return False, None
+        console.print(f"[green]Loaded image model: {escape(target_path.name)}[/green]")
+        return False, None
+
+    console.print(f"[red]Unknown command: /{escape(cmd)}[/red]")
+    console.print("Type [cyan]/help[/cyan] for available commands")
+    return False, None
+
+
+def _dispatch_image_input(
+    session: ImageSession,
+    user_input: str,
+    *,
+    model_dir: Optional[Path] = None,
+) -> tuple[bool, Optional[Path]]:
+    """Route input in ImageSession mode as slash command, escaped // prompt, or image prompt."""
+    stripped = user_input.strip()
+    if not stripped:
+        return False, None
+    if stripped.startswith("//"):
+        _run_image_prompt(session, stripped[1:])
+        return False, None
+    if stripped.startswith("/"):
+        return _handle_image_command(session, user_input, model_dir=model_dir)
+    _run_image_prompt(session, stripped)
+    return False, None
 
 
 def _handle_history(session: ChatSession, args: str) -> None:
@@ -2873,6 +3926,87 @@ def _render_saved_sessions(sessions: List[Dict[str, Any]], *, title: str = "Save
     console.print(Panel("\n".join(lines), title=title, border_style="blue"))
 
 
+def _recovery_session_path() -> Path:
+    """Return path to the hidden interactive crash-recovery checkpoint file."""
+    return SESSION_DIR / ".recovery.json"
+
+
+def _has_recoverable_state(session: ChatSession) -> bool:
+    """Return True if session has user/assistant turns or multiple branches worth checkpointing."""
+    if len(getattr(session, "branches", {})) > 1:
+        return True
+    return any(m.get("role") != "system" for m in getattr(session, "messages", []))
+
+
+def _update_crash_recovery_checkpoint(session: ChatSession) -> None:
+    """Persist or prune interactive crash-recovery snapshot atomically."""
+    rec_path = _recovery_session_path()
+    try:
+        if _has_recoverable_state(session):
+            session.save_session(rec_path, backup=False)
+        else:
+            rec_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _clear_crash_recovery_checkpoint() -> None:
+    """Remove interactive crash-recovery snapshot and any backup after clean exit."""
+    rec_path = _recovery_session_path()
+    try:
+        rec_path.unlink(missing_ok=True)
+        get_backup_path(rec_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _handle_recover(
+    session: ChatSession,
+    args: str,
+    *,
+    model_dir: Optional[Path] = None,
+) -> None:
+    """Handle /recover [discard] command to restore or clear a crash-recovery snapshot."""
+    rec_path = _recovery_session_path()
+    stripped = args.strip().lower()
+    if stripped in ("discard", "clear", "rm", "delete"):
+        _clear_crash_recovery_checkpoint()
+        console.print("[green]Discarded crash recovery snapshot[/green]")
+        return
+
+    if not rec_path.is_file():
+        console.print("[yellow]No crash recovery snapshot found[/yellow]")
+        return
+
+    try:
+        info = session.load_session(rec_path)
+    except Exception as e:
+        console.print(f"[red]Failed to restore crash recovery snapshot:[/red] {escape(str(e))}")
+        return
+
+    branch_note = (
+        f", branch={session.current_branch}"
+        if len(session.branches) > 1 or session.current_branch != "main"
+        else ""
+    )
+    console.print(
+        f"[green]Recovered session ({len(session.messages)} messages, "
+        f"ctx={session.ctx_size}{branch_note})[/green]"
+    )
+    missing = info.get("model_missing")
+    if missing:
+        console.print(
+            f"[yellow]Saved model not found ({escape(missing)}); "
+            f"kept {escape(Path(session.model_path).name)}[/yellow]"
+        )
+        candidate = get_model_manager(model_dir).find_by_filename(Path(missing).name)
+        if candidate is not None:
+            console.print(
+                f"[dim]Found {escape(candidate.name)} locally; "
+                f"run /model {escape(candidate.name)} to switch.[/dim]"
+            )
+
+
 def _list_saved_session_records() -> List[Dict[str, Any]]:
     """Inspect all saved JSON sessions in SESSION_DIR sorted newest first."""
     if not SESSION_DIR.exists():
@@ -2963,6 +4097,10 @@ def _handle_load(
         console.print(f"[red]Failed to load session:[/red] {escape(str(e))}")
         return
 
+    if info.get("recovered_from_backup"):
+        console.print(
+            "[yellow]Primary session file was corrupted; recovered from backup.[/yellow]"
+        )
     branch_note = f", branch={session.current_branch}" if len(session.branches) > 1 or session.current_branch != "main" else ""
     console.print(
         f"[green]Loaded session from {escape(str(path))} "
@@ -3021,6 +4159,152 @@ def _handle_speed(session: ChatSession, args: str, *, toggle_when_empty: bool) -
         title="Speed Stats",
         border_style="blue",
     ))
+
+
+def _launch_tui(
+    *,
+    ctx: Optional[typer.Context],
+    model: Optional[str],
+    model_dir: Optional[Path],
+    workspace: Optional[Path],
+    ctx_size: int,
+    threads: int,
+    kv_type: str,
+    auto_approve: bool,
+    show_thinking: bool,
+) -> None:
+    """Launch the full-screen OpenCode-style offline coding agent TUI."""
+    from .tui import ClichatTUI
+
+    resolved, config, flash_attn_override = _resolve_cli_settings(
+        ctx,
+        raw_values={
+            "model": model,
+            "ctx_size": ctx_size,
+            "ctx_policy": "compact",
+            "threads": threads,
+            "threads_batch": 0,
+            "batch_size": 512,
+            "ubatch_size": 512,
+            "kv_type": kv_type,
+            "mlock": False,
+            "flash_attn": False,
+            "numa": "disabled",
+            "preset": None,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 40,
+            "min_p": 0.05,
+            "repeat_penalty": 1.1,
+            "max_tokens": None,
+            "seed": -1,
+            "system": None,
+            "char": None,
+            "chat_format": None,
+            "show_speed": True,
+            "markdown": True,
+        },
+        diag=console,
+    )
+    effective_dir = _resolve_model_dir(model_dir, ctx, config)
+    manager = get_model_manager(effective_dir)
+    ws_root = (workspace or Path.cwd()).expanduser().resolve()
+
+    initial_path: Optional[Path] = None
+    model_selector = model if model is not None else resolved.get("model")
+    if model_selector is not None:
+        try:
+            initial_path = manager.resolve_model(str(model_selector))
+        except (ValueError, FileNotFoundError) as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(1)
+
+    def _session_factory(target_path: Path) -> ChatSession:
+        return _build_session_from_settings(
+            model_path=target_path,
+            settings=resolved,
+            char_prompt=None,
+            flash_attn_override=flash_attn_override,
+            diag=err_console,
+        )
+
+    tui_app = ClichatTUI(
+        manager=manager,
+        workspace_root=ws_root,
+        session_factory=_session_factory,
+        initial_model=initial_path,
+        auto_approve=auto_approve,
+        show_thinking=show_thinking,
+    )
+    tui_app.run()
+
+
+@app.command("tui")
+def tui_command(
+    ctx: typer.Context,
+    model: Optional[str] = typer.Argument(None, help="Model filename, path, or number from list"),
+    model_dir: Optional[Path] = typer.Option(
+        None, "--model-dir", envvar="CLICHAT_MODEL_DIR", help="Directory containing GGUF models"
+    ),
+    workspace: Optional[Path] = typer.Option(
+        None, "--workspace", "-w", help="Workspace directory for coding-agent tools (default: cwd)"
+    ),
+    ctx_size: int = typer.Option(4096, "--ctx", "-c", help="Context window size"),
+    threads: int = typer.Option(0, "--threads", "-t", help="CPU threads (0 = auto)"),
+    kv_type: str = typer.Option("f16", "--kv-type", help="KV cache type (f16, q8_0, q4_0)"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve", help="Auto-accept local tool calls without prompting"
+    ),
+    show_thinking: bool = typer.Option(
+        True, "--think/--no-think", help="Show collapsible model thinking blocks"
+    ),
+) -> None:
+    """Launch the full-screen OpenCode-style offline coding agent TUI."""
+    _launch_tui(
+        ctx=ctx,
+        model=model,
+        model_dir=model_dir,
+        workspace=workspace,
+        ctx_size=ctx_size,
+        threads=threads,
+        kv_type=kv_type,
+        auto_approve=auto_approve,
+        show_thinking=show_thinking,
+    )
+
+
+@app.command("code")
+def code_command(
+    ctx: typer.Context,
+    model: Optional[str] = typer.Argument(None, help="Model filename, path, or number from list"),
+    model_dir: Optional[Path] = typer.Option(
+        None, "--model-dir", envvar="CLICHAT_MODEL_DIR", help="Directory containing GGUF models"
+    ),
+    workspace: Optional[Path] = typer.Option(
+        None, "--workspace", "-w", help="Workspace directory for coding-agent tools (default: cwd)"
+    ),
+    ctx_size: int = typer.Option(4096, "--ctx", "-c", help="Context window size"),
+    threads: int = typer.Option(0, "--threads", "-t", help="CPU threads (0 = auto)"),
+    kv_type: str = typer.Option("f16", "--kv-type", help="KV cache type (f16, q8_0, q4_0)"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve", help="Auto-accept local tool calls without prompting"
+    ),
+    show_thinking: bool = typer.Option(
+        True, "--think/--no-think", help="Show collapsible model thinking blocks"
+    ),
+) -> None:
+    """Alias for `clichat tui`."""
+    _launch_tui(
+        ctx=ctx,
+        model=model,
+        model_dir=model_dir,
+        workspace=workspace,
+        ctx_size=ctx_size,
+        threads=threads,
+        kv_type=kv_type,
+        auto_approve=auto_approve,
+        show_thinking=show_thinking,
+    )
 
 
 def main() -> None:

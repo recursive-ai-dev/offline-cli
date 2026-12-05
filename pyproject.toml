@@ -7,12 +7,15 @@ license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "llama-cpp-python>=0.2.70",
+    "stable-diffusion-cpp-python>=0.4.0",
     "rich>=13.7.0",
+    "textual>=0.80.0",
     "typer>=0.9.0",
     "tomli>=2.0.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
+image = ["stable-diffusion-cpp-python>=0.4.0"]
 dev = ["pytest>=8.0.0", "ruff>=0.4.0"]
 
 [project.scripts]
@@ -22,9 +25,13 @@ clichat = "clichat.main:app"
 requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.packages.find]
+where = ["src"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]

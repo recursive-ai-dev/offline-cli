@@ -4,14 +4,16 @@ Local LLM chat CLI — runs GGUF models from `~/Downloads` purely on CPU, no net
 
 ## Features
 
-- **Pure CPU inference** — Uses `llama.cpp` with `n_gpu_layers=0`, no GPU needed
+- **Pure CPU inference** — Uses `llama.cpp` (`n_gpu_layers=0`) for LLMs and `stable-diffusion.cpp` on CPU for diffusion image GGUFs, no GPU needed
 - **No networking** — No downloads, no API calls, no loopback connections
-- **Recursive GGUF discovery & inspection** — Scans `~/Downloads` (or `--model-dir`), plus fast `clichat info` metadata and RAM estimation via `vocab_only=True`
+- **OpenCode / Claude Code style TUI (`clichat` / `clichat tui`)** — Full-screen Textual interface with streaming Markdown, collapsible thinking blocks (`<think>` / Gemma 4 channels), approval-gated coding tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `run_command`, `calc`) with diff previews, `/undo`, `@file` attachments, and a live context/model sidebar
+- **Recursive GGUF discovery & inspection** — Scans `~/Downloads` (or `--model-dir`), classifies text vs image-generation GGUFs (`SD 1.x`, `SD 2.x`, `SDXL`, `FLUX`, `SD3`, etc.), and estimates RAM via `vocab_only=True` or pure-Python header parsing
 - **Context window protection** — Pre-flight token counting with `error`, `trim`, or `compact` overflow policies and local `/compact` summarization
 - **CPU & KV cache tuning** — `--threads-batch`, `--batch-size`, `--ubatch-size`, `--kv-type` (`f16`, `q8_0`, `q4_0`), `--mlock`, `--flash-attn`, and `--numa`
 - **Persistent config & presets** — `~/.config/clichat/config.toml` defaults + built-in (`precise`, `balanced`, `creative`, `coding`) and custom presets
 - **Interactive REPL** — Tab completion, bracketed paste & `Alt+Enter` multi-line editing, optional live Markdown streaming, message editing (`/edit`), conversation forks (`/fork`, `/switch`), session tags & search (`/load`), prompt/character cards (`@name`), inline `@file` / `/attach` injection, offline RAG (`/index`, `/rag`), and approval-gated local tools (`/tools`)
 - **Offline RAG, Benchmarking & Batch Eval** — Hybrid SQLite FTS5 + `llama.cpp` embedding indexes (`clichat index`), CPU sweeps (`clichat bench`), and reproducible `.jsonl`/`.csv` dataset runs (`clichat batch`)
+- **Offline image generation (`imagine` & auto-routing)** — When `clichat` picks up an image-gen GGUF (in `list`, `info`, `chat`, `ask`, or `imagine`), generates images locally on CPU with zero network calls (supports full checkpoints and standalone UNet/DiT GGUFs with local `--vae`/`--clip-l`/`--clip-g`/`--t5xxl`)
 - **Unix-composable `ask`** — Piped `stdin`, `--file` context, `--stop`, `--json`, `--grammar`, `--json-schema`, `--stats` on `stderr`
 
 ## Installation
@@ -53,7 +55,15 @@ clichat info
 clichat info 1 --ctx 8192 --kv-type q8_0 --template
 ```
 
-### 3. Start interactive chat
+### 3. Start the offline coding-agent TUI (`clichat`)
+
+```bash
+clichat                             # Full-screen OpenCode-style TUI
+clichat tui 2 --ctx 8192            # Launch TUI with a specific model & context
+clichat code --auto-approve         # Alias with auto-accepted tool calls
+```
+
+### 4. Start classic inline REPL (`chat`)
 
 ```bash
 clichat chat                        # Interactive model selection
@@ -176,6 +186,25 @@ clichat bench 1 --ctx 2048,4096 --threads 4,8 --json-out bench.json
 clichat batch eval.jsonl -m model-q4.gguf -m model-q8.gguf --seed 42 -o out.jsonl
 ```
 
+### 8. Offline Image Generation (Image-Gen GGUFs)
+
+When `clichat` discovers an image-generation GGUF (such as SD 1.x/2.x, SDXL, SD3, or FLUX GGUFs), `clichat list` and `clichat info` classify it automatically, and `imagine`, `chat`, and `ask` run it locally on CPU via `stable-diffusion.cpp` with zero networking:
+
+```bash
+# Single-shot image generation (prints saved PNG path to stdout)
+clichat imagine "a cozy cabin in snowy mountains" -o cabin.png --steps 20 --seed 42 --stats
+
+# ask and chat also auto-detect image-gen GGUFs
+clichat ask -m picx_real_q8_0.gguf -o fox.png "a red fox in pine forest"
+clichat chat picx_real_q8_0.gguf
+
+# Standalone UNet/DiT GGUFs work offline with local companion files
+clichat imagine "neon cyberpunk street" -m flux-Q4_K.gguf \
+  --vae ae.safetensors --clip-l clip_l.safetensors --t5xxl t5xxl.gguf
+```
+
+Image mode interactive commands: `/neg`, `/size <WxH>`, `/steps`, `/cfg`, `/sampler`, `/scheduler`, `/seed`, `/output`, `/set`, `/params`, `/history`, `/regen`, `/info`, `/model` (supports switching between LLM and image GGUFs mid-session), `/exit`.
+
 ## Options
 
 | Option | Description | Default |
@@ -228,10 +257,10 @@ clichat batch eval.jsonl -m model-q4.gguf -m model-q8.gguf --seed 42 -o out.json
 ## How it works
 
 1. Scans `~/Downloads` recursively (or `--model-dir`) for `.gguf` files
-2. Loads model with `llama-cpp-python` (Python bindings for `llama.cpp`)
-3. Runs inference entirely on CPU (`n_gpu_layers=0`)
-4. No network calls — model weights loaded from local file only
-5. Uses `mmap` for efficient memory mapping of model file
+2. Inspects GGUF headers to distinguish text LLMs from diffusion image-generation GGUFs
+3. Loads LLMs with `llama-cpp-python` (`n_gpu_layers=0`) and image-gen GGUFs with `stable-diffusion-cpp-python` on CPU
+4. No network calls — model weights and tokenizers run from local files/built-in C++ vocabularies only
+5. Uses `mmap` for efficient memory mapping of model files
 
 ## License
 

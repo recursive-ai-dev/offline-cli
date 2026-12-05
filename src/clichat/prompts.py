@@ -53,10 +53,13 @@ def list_prompt_profiles(prompt_dir: Optional[Path] = None) -> List[Path]:
     root = get_prompt_dir(prompt_dir)
     if not root.is_dir():
         return []
+    resolved_root = root.resolve()
     files = [
         p
         for p in root.rglob("*")
-        if p.is_file() and p.suffix.lower() in PROMPT_EXTENSIONS
+        if p.is_file()
+        and p.suffix.lower() in PROMPT_EXTENSIONS
+        and p.resolve().is_relative_to(resolved_root)
     ]
     files.sort(key=lambda p: str(p.relative_to(root)).lower())
     return files
@@ -73,13 +76,16 @@ def profile_display_name(path: Path, prompt_dir: Optional[Path] = None) -> str:
 
 
 def resolve_prompt_profile(name: str, prompt_dir: Optional[Path] = None) -> Path:
-    """Resolve an @name or profile name from prompt_dir."""
+    """Resolve an @name or profile name strictly inside prompt_dir."""
     root = get_prompt_dir(prompt_dir)
+    resolved_root = root.resolve()
     cleaned = name.strip()
     if cleaned.startswith("@"):
         cleaned = cleaned[1:].strip()
     if not cleaned:
         raise ValueError("Prompt profile name cannot be empty")
+    if Path(cleaned).is_absolute() or ".." in Path(cleaned).parts:
+        raise PermissionError(f"Prompt profile path escapes prompt directory: {cleaned}")
 
     # Direct relative path inside prompt_dir
     direct_candidates = [root / cleaned]
@@ -87,6 +93,8 @@ def resolve_prompt_profile(name: str, prompt_dir: Optional[Path] = None) -> Path
         direct_candidates.append(root / f"{cleaned}{ext}")
     for cand in direct_candidates:
         if cand.is_file():
+            if not cand.resolve().is_relative_to(resolved_root):
+                raise PermissionError(f"Prompt profile path escapes prompt directory: {cleaned}")
             return cand
 
     profiles = list_prompt_profiles(root)

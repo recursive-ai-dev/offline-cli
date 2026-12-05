@@ -15,7 +15,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .context_window import ContextOverflowError
 from .parsers import CONTINUE_NUDGE, ToolLoopDetector, looks_unfinished

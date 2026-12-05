@@ -33,7 +33,7 @@ from .chat_templates import ChatTemplateMixin
 from .context_window import ContextOverflowError, ContextWindowMixin
 from .rag import format_rag_prompt, query_index
 from .runtime_settings import (
-    CTX_POLICIES,
+    CTX_POLICIES,  # re-exported for backward compat (read by main.py)
     KV_TYPES,
     NUMA_MODES,
     _is_finite_number,

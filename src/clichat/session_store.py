@@ -8,6 +8,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ._atomic import atomic_write_text, get_backup_path
+from .runtime_settings import (
+    CTX_POLICIES,
+    KV_TYPES,
+    _is_finite_number,
+    _is_strict_int,
+    _normalize_numa,
+    _resolve_flash_attn,
+)
 
 
 _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -508,3 +516,390 @@ class SessionStoreMixin:
 
         assert primary_err is not None
         raise primary_err
+
+    def load_session(self, path: Path) -> dict:
+        """
+        Transactionally load session state from a JSON file (with .bak crash recovery).
+
+        Validates all messages, branches, and numeric/runtime fields BEFORE reloading
+        the model or mutating session state so invalid files leave the active session intact.
+        """
+        data, recovered_from_backup = self._read_session_payload(path)
+
+        def _validated_attachments(raw: Any) -> List[Dict[str, Any]]:
+            """Validate serialized pending attachments, dropping malformed entries."""
+            if not isinstance(raw, list):
+                return []
+            cleaned: List[Dict[str, Any]] = []
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                label = item.get("label")
+                content = item.get("content")
+                if not isinstance(label, str) or not isinstance(content, str):
+                    continue
+                record = copy.deepcopy(item)
+                record["label"] = label
+                record["content"] = content
+                line_count = item.get("lines")
+                char_count = item.get("chars")
+                record["lines"] = (
+                    int(line_count)
+                    if _is_strict_int(line_count) and line_count >= 0
+                    else content.count("\n") + 1
+                )
+                record["chars"] = (
+                    int(char_count)
+                    if _is_strict_int(char_count) and char_count >= 0
+                    else len(content)
+                )
+                cleaned.append(record)
+            return cleaned
+
+        validated_messages: List[dict] = []
+        for item in data["messages"]:
+            if not isinstance(item, dict) or "role" not in item or "content" not in item:
+                raise ValueError("Invalid message entry in session file")
+            validated_messages.append({"role": str(item["role"]), "content": str(item["content"])})
+
+        now = _utc_now_iso()
+        parsed_created_at = (
+            str(data["created_at"])
+            if isinstance(data.get("created_at"), str) and data["created_at"]
+            else now
+        )
+        parsed_updated_at = (
+            str(data["updated_at"])
+            if isinstance(data.get("updated_at"), str) and data["updated_at"]
+            else parsed_created_at
+        )
+
+        # Validate branches upfront before any model reload/state mutation.
+        loaded_branches: Dict[str, Dict[str, Any]] = {}
+        raw_branches = data.get("branches")
+        if raw_branches is not None:
+            if not isinstance(raw_branches, dict):
+                raise ValueError("Invalid branches structure in session file")
+            for b_name, b_val in raw_branches.items():
+                if not isinstance(b_name, str) or not isinstance(b_val, dict):
+                    raise ValueError(f"Invalid branch entry '{b_name}' in session file")
+                b_msgs_raw = b_val.get("messages")
+                if not isinstance(b_msgs_raw, list):
+                    raise ValueError(f"Invalid messages list in branch '{b_name}'")
+                b_msgs = []
+                for m in b_msgs_raw:
+                    if not isinstance(m, dict) or "role" not in m or "content" not in m:
+                        raise ValueError(f"Invalid message entry in branch '{b_name}'")
+                    b_msgs.append({"role": str(m["role"]), "content": str(m["content"])})
+                b_sys = b_val.get("system_prompt")
+                b_char = b_val.get("char_prompt")
+                b_parent = b_val.get("parent")
+                reconciled_b_msgs, reconciled_b_sys = _reconcile_messages_and_system(
+                    b_msgs, str(b_sys) if isinstance(b_sys, str) else None
+                )
+                loaded_branches[b_name] = self._make_branch_record(
+                    messages=reconciled_b_msgs,
+                    system_prompt=reconciled_b_sys,
+                    char_prompt=str(b_char).strip() if isinstance(b_char, str) and b_char.strip() else None,
+                    parent=str(b_parent) if isinstance(b_parent, str) and b_parent else None,
+                    created_at=str(b_val.get("created_at") or parsed_created_at),
+                    updated_at=str(b_val.get("updated_at") or parsed_updated_at),
+                    pending_attachments=_validated_attachments(
+                        b_val.get("pending_attachments")
+                    ),
+                )
+
+        # Validate target model / context / runtime config before touching self.
+        saved_model = data.get("model_path")
+        saved_ctx = data.get("ctx_size")
+        model_missing: Optional[str] = None
+
+        target_model = self.model_path
+        if isinstance(saved_model, str) and saved_model:
+            if Path(saved_model).is_file():
+                target_model = saved_model
+            else:
+                model_missing = saved_model
+
+        target_ctx = (
+            saved_ctx
+            if _is_strict_int(saved_ctx) and saved_ctx > 0
+            else self.ctx_size
+        )
+
+        target_chat_format = self.chat_format
+        if "chat_format" in data:
+            raw_fmt = data["chat_format"]
+            if raw_fmt is None:
+                target_chat_format = None
+            elif isinstance(raw_fmt, str):
+                target_chat_format = raw_fmt.strip() or None
+
+        target_kv_type = self.kv_type
+        if isinstance(data.get("kv_type"), str) and data["kv_type"].strip().lower() in KV_TYPES:
+            target_kv_type = data["kv_type"].strip().lower()
+
+        target_batch = (
+            data["batch_size"]
+            if _is_strict_int(data.get("batch_size")) and data["batch_size"] > 0
+            else self.batch_size
+        )
+        target_ubatch = (
+            data["ubatch_size"]
+            if _is_strict_int(data.get("ubatch_size")) and data["ubatch_size"] > 0
+            else self.ubatch_size
+        )
+        target_mlock = (
+            data["mlock"] if isinstance(data.get("mlock"), bool) else self.mlock
+        )
+        target_numa = self.numa
+        if isinstance(data.get("numa"), (str, bool)):
+            try:
+                target_numa = _normalize_numa(data["numa"])
+            except ValueError:
+                target_numa = self.numa
+
+        target_fa_override = self._flash_attn_override
+        if isinstance(data.get("flash_attn"), bool):
+            target_fa_override = data["flash_attn"]
+        if target_kv_type != "f16" and target_fa_override is False:
+            target_fa_override = None
+        target_flash_attn = _resolve_flash_attn(target_kv_type, target_fa_override)
+
+        # RAG/tools/attachment state is session-level and independent of model reload.
+        target_ctx_warn_pct = (
+            data["ctx_warn_pct"]
+            if _is_strict_int(data.get("ctx_warn_pct"))
+            and 1 <= data["ctx_warn_pct"] <= 100
+            else self.ctx_warn_pct
+        )
+        target_pinned = (
+            data["pinned"] if isinstance(data.get("pinned"), bool) else self.pinned
+        )
+
+        target_rag_index = self.rag_index
+        if "rag_index" in data:
+            raw_rag_index = data["rag_index"]
+            target_rag_index = (
+                raw_rag_index.strip()
+                if isinstance(raw_rag_index, str) and raw_rag_index.strip()
+                else None
+            )
+        target_rag_enabled = (
+            data["rag_enabled"]
+            if isinstance(data.get("rag_enabled"), bool)
+            else self.rag_enabled
+        )
+        target_rag_top_k = (
+            data["rag_top_k"]
+            if _is_strict_int(data.get("rag_top_k")) and data["rag_top_k"] > 0
+            else self.rag_top_k
+        )
+        target_rag_embed_model = self.rag_embed_model
+        if "rag_embed_model" in data:
+            raw_embed = data["rag_embed_model"]
+            target_rag_embed_model = (
+                raw_embed.strip()
+                if isinstance(raw_embed, str) and raw_embed.strip()
+                else None
+            )
+        # Never let an untrusted session file enable tools; it may only disable them.
+        target_tools_enabled = self.tools_enabled and (
+            data["tools_enabled"]
+            if isinstance(data.get("tools_enabled"), bool)
+            else True
+        )
+        target_tools_root = self.tools_root
+        if isinstance(data.get("tools_root"), str) and data["tools_root"].strip():
+            target_tools_root = Path(data["tools_root"]).expanduser()
+
+        old_threads = self.threads
+        old_threads_batch = self.threads_batch
+        new_threads = (
+            data["threads"]
+            if "threads" in data and _is_strict_int(data["threads"]) and data["threads"] >= 0
+            else old_threads
+        )
+        new_threads_batch = (
+            data["threads_batch"]
+            if "threads_batch" in data
+            and _is_strict_int(data["threads_batch"])
+            and data["threads_batch"] >= 0
+            else old_threads_batch
+        )
+
+        model_switched = target_model != self.model_path
+        ctx_changed = target_ctx != self.ctx_size
+        chat_format_changed = target_chat_format != self.chat_format
+        runtime_changed = (
+            target_kv_type != self.kv_type
+            or target_batch != self.batch_size
+            or target_ubatch != self.ubatch_size
+            or target_mlock != self.mlock
+            or target_numa != self.numa
+            or target_flash_attn != self.flash_attn
+        )
+
+        self.threads = new_threads
+        self.threads_batch = new_threads_batch
+        try:
+            if model_switched or ctx_changed or chat_format_changed or runtime_changed:
+                self._reload(
+                    target_model,
+                    target_ctx,
+                    chat_format=target_chat_format,
+                    kv_type=target_kv_type,
+                    flash_attn_override=target_fa_override,
+                    batch_size=target_batch,
+                    ubatch_size=target_ubatch,
+                    mlock=target_mlock,
+                    numa=target_numa,
+                )
+            elif "threads" in data or "threads_batch" in data:
+                self._apply_runtime_threads()
+        except Exception:
+            self.threads = old_threads
+            self.threads_batch = old_threads_batch
+            raise
+
+        if "temperature" in data and _is_finite_number(data["temperature"]):
+            self.set_temperature(float(data["temperature"]))
+        if "top_p" in data and _is_finite_number(data["top_p"]):
+            self.set_top_p(float(data["top_p"]))
+        if "top_k" in data and _is_strict_int(data["top_k"]):
+            self.set_top_k(data["top_k"])
+        if "min_p" in data and _is_finite_number(data["min_p"]):
+            self.set_min_p(float(data["min_p"]))
+        if "repeat_penalty" in data and _is_finite_number(data["repeat_penalty"]):
+            self.set_repeat_penalty(float(data["repeat_penalty"]))
+        if "max_tokens" in data:
+            max_tok = data["max_tokens"]
+            self.set_max_tokens(max_tok if _is_strict_int(max_tok) else None)
+        if "seed" in data and _is_strict_int(data["seed"]):
+            self.set_seed(data["seed"])
+        if "show_speed" in data and isinstance(data["show_speed"], bool):
+            self.show_speed = data["show_speed"]
+        if "markdown" in data and isinstance(data["markdown"], bool):
+            self.markdown = data["markdown"]
+        if isinstance(data.get("ctx_policy"), str) and data["ctx_policy"].strip().lower() in CTX_POLICIES:
+            self.ctx_policy = data["ctx_policy"].strip().lower()
+        self.active_preset = data["preset"] if isinstance(data.get("preset"), str) else None
+
+        self.last_stats = None
+        self.last_context_notice = None
+        self.last_prompt_notice = None
+        self.last_rag_sources = []
+        self._turn_rag_prompt = None
+        self._turn_rag_query = None
+
+        stats = data.get("stats")
+        if isinstance(stats, dict):
+            turns = stats.get("total_turns", 0)
+            comp_tokens = stats.get("total_completion_tokens", 0)
+            gen_time = stats.get("total_gen_time_s", 0.0)
+            self.total_turns = turns if _is_strict_int(turns) and turns >= 0 else 0
+            self.total_completion_tokens = (
+                comp_tokens if _is_strict_int(comp_tokens) and comp_tokens >= 0 else 0
+            )
+            self.total_gen_time_s = (
+                float(gen_time) if _is_finite_number(gen_time) and float(gen_time) >= 0.0 else 0.0
+            )
+        else:
+            self.total_turns = 0
+            self.total_completion_tokens = 0
+            self.total_gen_time_s = 0.0
+
+        self.created_at = parsed_created_at
+        self.updated_at = parsed_updated_at
+        raw_tags = data.get("tags")
+        self.tags = (
+            _normalize_tags(t for t in raw_tags if isinstance(t, str))
+            if isinstance(raw_tags, list)
+            else []
+        )
+
+        raw_sys = data.get("system_prompt")
+        reconciled_msgs, reconciled_sys = _reconcile_messages_and_system(
+            validated_messages,
+            raw_sys if isinstance(raw_sys, str) else None,
+        )
+        raw_char = data.get("char_prompt")
+        top_char = raw_char.strip() if isinstance(raw_char, str) and raw_char.strip() else None
+
+        target_branch = (
+            str(data["current_branch"]).strip()
+            if isinstance(data.get("current_branch"), str) and data["current_branch"].strip()
+            else "main"
+        )
+        if not loaded_branches:
+            loaded_branches[target_branch] = self._make_branch_record(
+                messages=reconciled_msgs,
+                system_prompt=reconciled_sys,
+                char_prompt=top_char,
+                parent=None,
+                created_at=self.created_at,
+                updated_at=self.updated_at,
+                pending_attachments=[],
+            )
+        elif target_branch not in loaded_branches:
+            # Never clobber an existing branch if current_branch is missing/corrupted.
+            if reconciled_msgs:
+                fallback_name = (
+                    target_branch
+                    if _BRANCH_NAME_RE.match(target_branch)
+                    else ("main" if "main" not in loaded_branches else "recovered")
+                )
+                loaded_branches[fallback_name] = self._make_branch_record(
+                    messages=reconciled_msgs,
+                    system_prompt=reconciled_sys,
+                    char_prompt=top_char,
+                    parent=None,
+                    created_at=self.created_at,
+                    updated_at=self.updated_at,
+                    pending_attachments=[],
+                )
+                target_branch = fallback_name
+            else:
+                target_branch = next(iter(loaded_branches))
+                b_rec = loaded_branches[target_branch]
+                reconciled_msgs = copy.deepcopy(b_rec["messages"])
+                reconciled_sys = b_rec["system_prompt"]
+                top_char = b_rec["char_prompt"]
+        else:
+            # Active branch exists in loaded_branches; reconcile top-level vs branch snapshot.
+            b_rec = loaded_branches[target_branch]
+            if not reconciled_msgs and b_rec["messages"]:
+                reconciled_msgs = copy.deepcopy(b_rec["messages"])
+                reconciled_sys = b_rec["system_prompt"]
+                top_char = b_rec["char_prompt"]
+
+        self.messages = reconciled_msgs
+        self.system_prompt = reconciled_sys
+        self.char_prompt = top_char
+        self.current_branch = target_branch
+        self.branches = loaded_branches
+        self.ctx_warn_pct = target_ctx_warn_pct
+        self.pinned = target_pinned
+        self.rag_index = target_rag_index
+        self.rag_enabled = target_rag_enabled
+        self.rag_top_k = target_rag_top_k
+        self.rag_embed_model = target_rag_embed_model
+        self.tools_enabled = target_tools_enabled
+        self.tools_root = target_tools_root
+        restored_attachments = _validated_attachments(data.get("pending_attachments"))
+        if not restored_attachments:
+            restored_attachments = copy.deepcopy(
+                list(self.branches.get(target_branch, {}).get("pending_attachments") or [])
+            )
+        self.pending_attachments = restored_attachments
+        self._sync_active_branch()
+        self._reset_native_kv_cache()
+
+        return {
+            "model_switched": model_switched,
+            "ctx_changed": ctx_changed,
+            "chat_format_changed": chat_format_changed,
+            "runtime_changed": runtime_changed,
+            "model_missing": model_missing,
+            "recovered_from_backup": recovered_from_backup,
+        }

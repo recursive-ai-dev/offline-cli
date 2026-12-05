@@ -13,6 +13,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
     except ModuleNotFoundError:
         tomllib = None  # type: ignore[assignment]
 
+from .runtime_settings import _normalize_numa as _normalize_numa_config
+
 
 CONFIG_PATH = Path.home() / ".config" / "clichat" / "config.toml"
 
@@ -173,20 +175,6 @@ def _normalize_preset_values(raw: Dict[str, Any], name: str) -> Dict[str, Any]:
     if not normalized:
         raise ValueError(f"Preset '{name}' defines no valid sampling settings")
     return normalized
-
-
-def _normalize_numa_config(val: Any) -> str:
-    """Normalize config numa setting (bool or string) to canonical string."""
-    if isinstance(val, bool):
-        return "distribute" if val else "disabled"
-    if isinstance(val, str):
-        cleaned = val.strip().lower()
-        if cleaned in ("true", "1", "yes", "on"):
-            return "distribute"
-        if cleaned in ("false", "0", "no", "off", "none", ""):
-            return "disabled"
-        return cleaned
-    raise ValueError(f"Invalid numa config value: {val!r}")
 
 
 def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:

@@ -18,7 +18,7 @@ from ._llama_compat import (
     safe_embed,
     suppress_stdout_stderr,
 )
-from .tools import _open_sandbox_fd
+from .tools import _open_sandbox_fd, sanitize_untrusted_tool_output
 
 _REAL_LLAMA_CLS = Llama
 
@@ -820,12 +820,20 @@ def query_index(
 
 
 def format_rag_prompt(prompt: str, results: List[Dict[str, Any]]) -> str:
-    """Prepend retrieved RAG excerpts with inline source citations to a prompt."""
+    """Prepend retrieved RAG excerpts with inline source citations to a prompt.
+
+    Retrieved excerpts are passive reference data: breakout control tokens are
+    sanitized while ``[path:start-end]`` inline citations are preserved.
+    """
     if not results:
         return prompt
     blocks = []
     for idx, item in enumerate(results, 1):
-        blocks.append(f"[{idx}] {item['citation']}\n{item['content']}")
+        # Retrieved excerpts are passive reference data: sanitize breakout tokens
+        # so file content cannot impersonate chat-template control or tool-call
+        # syntax, while preserving the [path:start-end] inline citations.
+        safe_content = sanitize_untrusted_tool_output(str(item['content']))
+        blocks.append(f"[{idx}] {item['citation']}\n{safe_content}")
     context_text = "\n\n".join(blocks)
     return (
         "Use only the following local knowledge-base excerpts to answer accurately. "

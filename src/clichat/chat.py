@@ -5,17 +5,13 @@ import hashlib
 import json
 import math
 import multiprocessing
-import re
 import secrets
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple, Union
 
-from llama_cpp import Llama, llama_chat_format
-from llama_cpp.llama_chat_format import Jinja2ChatFormatter
+from llama_cpp import Llama
 
-from ._atomic import atomic_write_text, get_backup_path
 from ._llama_compat import (
     create_llama_instance,
     get_default_seed,
@@ -25,8 +21,21 @@ from ._llama_compat import (
     safe_tokenize,
     set_context_threads,
 )
+from .chat_templates import ChatTemplateMixin
+from .context_window import ContextOverflowError, ContextWindowMixin
 from .rag import format_rag_prompt, query_index
 from .parsers import ToolLoopDetector
+from .session_store import (
+    _BRANCH_NAME_RE,
+    _is_valid_session_json,
+    _normalize_tags,
+    _reconcile_messages_and_system,
+    _utc_now_iso,
+    _validate_branch_name,
+    SessionStoreMixin,
+    filter_sessions,
+    inspect_session_file,
+)
 from .tools import (
     TOOL_NAMES,
     TOOL_SCHEMAS,
@@ -34,6 +43,7 @@ from .tools import (
     collect_response_with_tool_calls,
     execute_local_tool,
     model_supports_native_tools,
+    sanitize_untrusted_tool_output,
 )
 
 _REAL_LLAMA_CLS = Llama
@@ -54,215 +64,6 @@ NUMA_MODES: Dict[str, Any] = {
     "numactl": get_numa_value("numactl"),
     "mirror": get_numa_value("mirror"),
 }
-
-_SYS_PROBE_SENTINEL = "__CLICHAT_SYSTEM_SENTINEL_7F3A__"
-_USR_PROBE_SENTINEL = "__CLICHAT_USER_SENTINEL_9C2E__"
-_SYSTEM_DROPPING_FORMATS = {
-    "gemma",
-    "mistral-instruct",
-    "vicuna",
-    "intel",
-    "openbuddy",
-    "phind",
-    "open-orca",
-}
-
-
-class ContextOverflowError(ValueError):
-    """Raised when prompt tokens exceed the active context window policy."""
-
-
-class _FormatProbeDone(Exception):
-    """Internal control-flow signal raised after capturing formatted prompt."""
-
-
-class _FormatProbeLlama:
-    """Minimal Llama stub to capture formatted prompt strings from llama_chat_format handlers."""
-
-    def __init__(self) -> None:
-        self.verbose = False
-        self.captured_prompt: Optional[str] = None
-
-    def tokenize(self, text: bytes, add_bos: bool = True, special: bool = False) -> List[int]:
-        self.captured_prompt = text.decode("utf-8", errors="replace")
-        raise _FormatProbeDone()
-
-
-_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-
-
-def _utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 seconds precision."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _validate_branch_name(name: str) -> str:
-    """Validate and normalize a conversation branch name."""
-    cleaned = name.strip()
-    if not cleaned or not _BRANCH_NAME_RE.match(cleaned):
-        raise ValueError(
-            "Branch name must start with a letter/digit and use only A-Z, a-z, 0-9, '.', '_', '-'"
-        )
-    return cleaned
-
-
-def _normalize_tags(tags: Iterable[str]) -> List[str]:
-    """Normalize and deduplicate tag names preserving order."""
-    seen: set[str] = set()
-    result: List[str] = []
-    for raw in tags:
-        cleaned = str(raw).strip().lower().lstrip("#")
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            result.append(cleaned)
-    return result
-
-
-def _is_valid_session_json(raw_text: str) -> bool:
-    """Return True if raw_text is valid JSON representing a session dict with messages."""
-    try:
-        data = json.loads(raw_text)
-    except Exception:
-        return False
-    return isinstance(data, dict) and isinstance(data.get("messages"), list)
-
-
-def _reconcile_messages_and_system(
-    raw_messages: List[dict],
-    raw_system: Optional[str],
-) -> Tuple[List[dict], Optional[str]]:
-    """Keep leading system message and system_prompt strictly synchronized without silent loss."""
-    messages = [{"role": str(m["role"]), "content": str(m["content"])} for m in raw_messages]
-    clean_sys = raw_system.strip() if isinstance(raw_system, str) and raw_system.strip() else None
-
-    if messages and messages[0].get("role") == "system":
-        lead_sys = messages[0].get("content", "").strip()
-        if lead_sys:
-            messages[0]["content"] = lead_sys
-            return messages, lead_sys
-        messages.pop(0)
-
-    if clean_sys:
-        messages.insert(0, {"role": "system", "content": clean_sys})
-        return messages, clean_sys
-    return messages, None
-
-
-def inspect_session_file(path: Path) -> Optional[Dict[str, Any]]:
-    """Read session JSON metadata and short preview without loading a model."""
-    corrupted = False
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        data = None
-        corrupted = True
-
-    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
-        corrupted = True
-        bak_path = get_backup_path(path)
-        if bak_path.is_file():
-            try:
-                bak_data = json.loads(bak_path.read_text(encoding="utf-8"))
-                if isinstance(bak_data, dict) and isinstance(bak_data.get("messages"), list):
-                    data = bak_data
-                else:
-                    return None
-            except Exception:
-                return None
-        else:
-            return None
-
-    messages = [
-        m
-        for m in data["messages"]
-        if isinstance(m, dict) and "role" in m and "content" in m
-    ]
-    non_system = [m for m in messages if m.get("role") != "system"]
-    preview_src = ""
-    if non_system:
-        first_msg = str(non_system[0].get("content", "")).strip()
-        preview_src = " ".join(first_msg.split())
-    if len(preview_src) > 64:
-        preview_src = preview_src[:61] + "..."
-
-    model_path_raw = data.get("model_path")
-    model_name = (
-        str(data.get("model_name")).strip()
-        if isinstance(data.get("model_name"), str) and data.get("model_name").strip()
-        else (Path(model_path_raw).name if isinstance(model_path_raw, str) and model_path_raw else "unknown")
-    )
-    tags = (
-        _normalize_tags(t for t in data["tags"] if isinstance(t, str))
-        if isinstance(data.get("tags"), list)
-        else []
-    )
-    raw_branches = data.get("branches")
-    branch_names = (
-        list(raw_branches.keys())
-        if isinstance(raw_branches, dict) and raw_branches
-        else [str(data.get("current_branch") or "main")]
-    )
-    updated_at = str(data.get("updated_at") or "")
-    created_at = str(data.get("created_at") or "")
-    if not updated_at and path.exists():
-        updated_at = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat(
-            timespec="seconds"
-        )
-
-    all_text_parts = [path.stem, model_name, *tags, *branch_names]
-    for m in messages:
-        all_text_parts.append(str(m.get("content", "")))
-    if isinstance(raw_branches, dict):
-        for b_data in raw_branches.values():
-            if isinstance(b_data, dict) and isinstance(b_data.get("messages"), list):
-                for m in b_data["messages"]:
-                    if isinstance(m, dict):
-                        all_text_parts.append(str(m.get("content", "")))
-
-    return {
-        "stem": path.stem,
-        "path": path,
-        "model_name": model_name,
-        "created_at": created_at,
-        "updated_at": updated_at,
-        "tags": tags,
-        "current_branch": str(data.get("current_branch") or "main"),
-        "branch_names": branch_names,
-        "message_count": len(messages),
-        "preview": preview_src or "(empty)",
-        "searchable": "\n".join(all_text_parts).lower(),
-        "recovered_from_backup": corrupted,
-    }
-
-
-def filter_sessions(sessions: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
-    """Filter inspected session records by query (supports ``tag:<t>`` and ``model:<m>``)."""
-    cleaned = query.strip().lower()
-    if not cleaned:
-        return sessions
-
-    terms = cleaned.split()
-    matched: List[Dict[str, Any]] = []
-    for sess in sessions:
-        ok = True
-        for term in terms:
-            if term.startswith("tag:"):
-                wanted_tag = term[4:].lstrip("#")
-                if wanted_tag and wanted_tag not in sess["tags"]:
-                    ok = False
-                    break
-            elif term.startswith("model:"):
-                wanted_model = term[6:]
-                if wanted_model and wanted_model not in sess["model_name"].lower():
-                    ok = False
-                    break
-            elif term not in sess["searchable"]:
-                ok = False
-                break
-        if ok:
-            matched.append(sess)
-    return matched
-
 
 def _is_strict_int(value: Any) -> bool:
     """Return True if value is an int and not a bool."""
@@ -323,7 +124,7 @@ def _resolve_flash_attn(kv_type: str, flash_attn_override: Optional[bool]) -> bo
     return bool(flash_attn_override) if flash_attn_override is not None else False
 
 
-class ChatSession:
+class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
     """Manages a chat session with a GGUF model using llama.cpp (CPU only)."""
 
     def __init__(
@@ -407,6 +208,8 @@ class ChatSession:
         self.total_gen_time_s: float = 0.0
         self.total_turns: int = 0
         self._sys_support_cache: Dict[Tuple[int, Optional[str]], Tuple[bool, Optional[str]]] = {}
+        self._tool_support_cache: Dict[Tuple[int, Optional[str]], Tuple[bool, Optional[str]]] = {}
+        self._tool_nonce: str = secrets.token_hex(6)
 
         self.llm: Optional[Llama] = None
         self._apply_model(ctx_size)
@@ -465,6 +268,7 @@ class ChatSession:
         actual_ctx = llm.n_ctx() if hasattr(llm, "n_ctx") else None
         self.llm = llm
         self._sys_support_cache.clear()
+        self._tool_support_cache.clear()
         self.ctx_size = (
             actual_ctx
             if _is_strict_int(actual_ctx) and actual_ctx > 0
@@ -515,6 +319,8 @@ class ChatSession:
             self.llm = None
         if hasattr(self, "_sys_support_cache"):
             self._sys_support_cache.clear()
+        if hasattr(self, "_tool_support_cache"):
+            self._tool_support_cache.clear()
 
     def _reset_native_kv_cache(self) -> None:
         """Reset llama.cpp KV/recurrent memory state when switching branches or clearing."""
@@ -647,46 +453,6 @@ class ChatSession:
             self.active_preset = name.strip().lower() or None
         return applied
 
-    @staticmethod
-    def _make_branch_record(
-        *,
-        messages: List[dict],
-        system_prompt: Optional[str],
-        char_prompt: Optional[str],
-        parent: Optional[str],
-        created_at: str,
-        updated_at: str,
-        pending_attachments: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        """Create a deeply-isolated branch snapshot dict."""
-        return {
-            "messages": copy.deepcopy([dict(m) for m in messages]),
-            "system_prompt": system_prompt,
-            "char_prompt": char_prompt,
-            "parent": parent,
-            "created_at": created_at,
-            "updated_at": updated_at,
-            "pending_attachments": copy.deepcopy(list(pending_attachments or [])),
-        }
-
-    def _sync_active_branch(self, *, touch: bool = False) -> None:
-        """Persist current messages/prompts/attachments into the active branch entry."""
-        if not hasattr(self, "branches"):
-            return
-        now = _utc_now_iso()
-        if touch:
-            self.updated_at = now
-        existing = self.branches.get(self.current_branch, {})
-        self.branches[self.current_branch] = self._make_branch_record(
-            messages=self.messages,
-            system_prompt=self.system_prompt,
-            char_prompt=self.char_prompt,
-            parent=existing.get("parent"),
-            created_at=str(existing.get("created_at") or self.created_at),
-            updated_at=now if touch else str(existing.get("updated_at") or self.updated_at),
-            pending_attachments=getattr(self, "pending_attachments", []),
-        )
-
     def _ensure_system_message(self) -> None:
         """Ensure self.system_prompt and self.messages[0] remain consistent."""
         if not hasattr(self, "messages"):
@@ -721,94 +487,6 @@ class ChatSession:
         self.tags = [t for t in self.tags if t not in to_remove]
         self.updated_at = _utc_now_iso()
         return list(self.tags)
-
-    def fork_branch(self, name: str) -> str:
-        """Fork the current conversation thread into a new isolated branch and switch to it."""
-        target = _validate_branch_name(name)
-        self._sync_active_branch()
-        if target in self.branches:
-            raise ValueError(f"Branch '{target}' already exists")
-        now = _utc_now_iso()
-        parent = self.current_branch
-        self.branches[target] = self._make_branch_record(
-            messages=self.messages,
-            system_prompt=self.system_prompt,
-            char_prompt=self.char_prompt,
-            parent=parent,
-            created_at=now,
-            updated_at=now,
-            pending_attachments=[],
-        )
-        self.current_branch = target
-        self.messages = copy.deepcopy(self.branches[target]["messages"])
-        self.pending_attachments = []
-        self.last_context_notice = None
-        self.last_prompt_notice = None
-        self.last_stats = None
-        self.last_rag_sources = []
-        self._turn_rag_prompt = None
-        self._turn_rag_query = None
-        self.updated_at = now
-        return target
-
-    def switch_branch(self, name: str) -> Dict[str, Any]:
-        """Switch active conversation thread to another saved branch with strict state isolation."""
-        target = _validate_branch_name(name)
-        self._sync_active_branch()
-        if target not in self.branches:
-            available = ", ".join(self.branches.keys())
-            raise ValueError(f"Branch '{target}' not found. Available: {available}")
-
-        if target != self.current_branch:
-            branch_data = self.branches[target]
-            self.current_branch = target
-            reconciled_msgs, reconciled_sys = _reconcile_messages_and_system(
-                branch_data.get("messages", []),
-                branch_data.get("system_prompt"),
-            )
-            self.messages = copy.deepcopy(reconciled_msgs)
-            self.system_prompt = reconciled_sys
-            self.char_prompt = branch_data.get("char_prompt")
-            self.pending_attachments = copy.deepcopy(
-                list(branch_data.get("pending_attachments") or [])
-            )
-            self.last_context_notice = None
-            self.last_prompt_notice = None
-            self.last_stats = None
-            self.last_rag_sources = []
-            self._turn_rag_prompt = None
-            self._turn_rag_query = None
-            self._reset_native_kv_cache()
-
-        return {
-            "branch": self.current_branch,
-            "messages": len(self.messages),
-            "system_prompt": self.system_prompt,
-            "char_prompt": self.char_prompt,
-        }
-
-    def list_branches(self) -> List[Dict[str, Any]]:
-        """List all branches in this session with metadata and preview."""
-        self._sync_active_branch()
-        items: List[Dict[str, Any]] = []
-        for name, data in self.branches.items():
-            msgs = data.get("messages", [])
-            non_sys = [m for m in msgs if m.get("role") != "system"]
-            preview = ""
-            if non_sys:
-                preview = " ".join(str(non_sys[-1].get("content", "")).split())
-                if len(preview) > 60:
-                    preview = preview[:57] + "..."
-            items.append({
-                "name": name,
-                "active": name == self.current_branch,
-                "message_count": len(msgs),
-                "parent": data.get("parent"),
-                "created_at": data.get("created_at", ""),
-                "updated_at": data.get("updated_at", ""),
-                "preview": preview or "(empty)",
-            })
-        return items
 
     def set_system_prompt(self, prompt: Optional[str]) -> None:
         """Set or clear the top-level system prompt in conversation history."""
@@ -863,171 +541,6 @@ class ChatSession:
             if isinstance(fmt, str) and fmt.strip():
                 return fmt.strip()
         return None
-
-    def _resolve_chat_template(self, metadata: dict) -> Optional[str]:
-        """Look up the active Jinja2 chat template in GGUF metadata when applicable."""
-        chat_format = self._effective_chat_format()
-        candidates: List[str] = []
-        if isinstance(chat_format, str) and chat_format:
-            if chat_format == "chat_template.default":
-                candidates.append("tokenizer.chat_template")
-            elif chat_format.startswith("chat_template."):
-                candidates.append(f"tokenizer.{chat_format}")
-            else:
-                # If a registered built-in handler (like mistral-instruct/chatml) is active
-                # and no explicit tokenizer.chat_template.<name> variant exists, prefer it
-                # over generic tokenizer.chat_template only when metadata lacks that variant.
-                variant_key = f"tokenizer.chat_template.{chat_format}"
-                if variant_key in metadata:
-                    candidates.append(variant_key)
-                else:
-                    registry = llama_chat_format.LlamaChatCompletionHandlerRegistry()
-                    if chat_format in getattr(registry, "_chat_handlers", {}):
-                        return None
-                    candidates.append("tokenizer.chat_template")
-        else:
-            candidates.append("tokenizer.chat_template")
-
-        for key in candidates:
-            template = metadata.get(key)
-            if isinstance(template, str) and template:
-                return template
-        return None
-
-    def _format_messages_with_active_template(
-        self, messages: List[dict]
-    ) -> Tuple[Optional[str], bool, Optional[Exception]]:
-        """
-        Format ``messages`` with the active Jinja2 or built-in llama_chat_format handler.
-
-        Returns ``(prompt_text, added_special, format_error)``.
-        """
-        if self.llm is None:
-            return None, False, None
-
-        metadata = getattr(self.llm, "metadata", None)
-        if isinstance(metadata, dict):
-            template = self._resolve_chat_template(metadata)
-            if template:
-                bos_token, eos_token = self._get_special_tokens()
-                try:
-                    formatter = Jinja2ChatFormatter(
-                        template=template,
-                        eos_token=eos_token,
-                        bos_token=bos_token,
-                        add_generation_prompt=True,
-                    )
-                    res = formatter(messages=messages)
-                    return res.prompt, True, None
-                except Exception as exc:
-                    return None, True, exc
-
-        eff_fmt = self._effective_chat_format()
-        if isinstance(eff_fmt, str) and eff_fmt:
-            registry = llama_chat_format.LlamaChatCompletionHandlerRegistry()
-            handler = getattr(registry, "_chat_handlers", {}).get(eff_fmt)
-            if callable(handler):
-                probe = _FormatProbeLlama()
-                try:
-                    handler(llama=probe, messages=messages)
-                except _FormatProbeDone:
-                    return probe.captured_prompt, True, None
-                except AttributeError:
-                    # Function-calling handlers may require full Llama attributes not on probe.
-                    return None, False, None
-                except Exception as exc:
-                    return None, False, exc
-
-        return None, False, None
-
-    def _supports_system_role(self) -> Tuple[bool, Optional[str]]:
-        """
-        Detect whether the active template/chat_format preserves ``role='system'``.
-
-        Detects both built-in llama-cpp-python formatters that silently drop
-        system prompts (gemma, mistral-instruct, vicuna, intel, openbuddy, phind,
-        open-orca) and Jinja2 templates that omit or reject system messages.
-        """
-        if self.llm is None:
-            return True, None
-        eff_fmt = self._effective_chat_format()
-        cache_key = (id(self.llm), eff_fmt)
-        if cache_key in self._sys_support_cache:
-            return self._sys_support_cache[cache_key]
-
-        probe_msgs = [
-            {"role": "system", "content": _SYS_PROBE_SENTINEL},
-            {"role": "user", "content": _USR_PROBE_SENTINEL},
-        ]
-        formatted, _, err = self._format_messages_with_active_template(probe_msgs)
-        if err is not None:
-            result = (False, eff_fmt or "chat template")
-        elif formatted is not None:
-            preserved = _SYS_PROBE_SENTINEL in formatted
-            result = (preserved, None if preserved else (eff_fmt or "chat template"))
-        elif eff_fmt and eff_fmt.lower() in _SYSTEM_DROPPING_FORMATS:
-            result = (False, eff_fmt)
-        else:
-            result = (True, None)
-
-        self._sys_support_cache[cache_key] = result
-        return result
-
-    def _prepare_outbound_messages(
-        self,
-        messages: List[dict],
-        *,
-        for_counting: bool = False,
-        record_notice: bool = False,
-    ) -> List[dict]:
-        """
-        Prepare outbound messages for llama.cpp, preventing silent system-prompt loss.
-
-        If the active chat template/format drops or rejects ``role='system'``, folds
-        system prompt text into the first user message in the outbound copy while
-        leaving ``self.messages`` untouched.
-        """
-        has_system = any(m.get("role") == "system" and str(m.get("content", "")).strip() for m in messages)
-        if not has_system:
-            return messages
-
-        supported, fmt_label = self._supports_system_role()
-        if supported:
-            return messages
-
-        sys_parts = [
-            str(m.get("content", "")).strip()
-            for m in messages
-            if m.get("role") == "system" and str(m.get("content", "")).strip()
-        ]
-        sys_block = "\n\n".join(sys_parts)
-        non_sys = [dict(m) for m in messages if m.get("role") != "system"]
-
-        folded = False
-        for idx, msg in enumerate(non_sys):
-            if msg.get("role") == "user":
-                usr_text = str(msg.get("content", ""))
-                combined = (
-                    f"[System Instructions]\n{sys_block}\n\n{usr_text}"
-                    if usr_text
-                    else f"[System Instructions]\n{sys_block}"
-                )
-                non_sys[idx] = {**msg, "content": combined}
-                folded = True
-                break
-
-        if not folded:
-            if for_counting:
-                non_sys.insert(0, {"role": "user", "content": f"[System Instructions]\n{sys_block}"})
-            else:
-                return messages
-
-        if record_notice:
-            self.last_prompt_notice = (
-                f"System prompt folded into first user message "
-                f"(format '{fmt_label}' does not support system role)"
-            )
-        return non_sys
 
     def _count_text_tokens(
         self, text: str, *, add_bos: bool = False, special: bool = False
@@ -1175,261 +688,6 @@ class ChatSession:
                     stream.close()
                 except Exception:
                     pass
-
-    def _output_headroom(self) -> int:
-        """Return token headroom reserved for assistant generation."""
-        if self.max_tokens is not None and self.max_tokens > 0:
-            if self.max_tokens < self.ctx_size:
-                return self.max_tokens
-            return max(1, self.ctx_size // 4)
-        return min(512, max(1, self.ctx_size // 4))
-
-    def _prompt_budget(self, max_tokens_override: Optional[int] = None) -> int:
-        """Return target prompt token budget leaving room for assistant output."""
-        if max_tokens_override is not None and max_tokens_override > 0:
-            headroom = (
-                max_tokens_override
-                if max_tokens_override < self.ctx_size
-                else max(1, self.ctx_size // 4)
-            )
-        else:
-            headroom = self._output_headroom()
-        return max(1, self.ctx_size - headroom)
-
-    def _summarize_messages_local(
-        self,
-        messages_to_summarize: List[dict],
-        *,
-        instructions: Optional[str] = None,
-    ) -> str:
-        """Summarize earlier turns locally using the active loaded model."""
-        if self.llm is None:
-            raise RuntimeError("Model is not loaded. Use /context <size> to reload.")
-
-        summary_max_tokens = min(384, max(64, self.ctx_size // 4))
-        chunk_budget = max(64, self.ctx_size - summary_max_tokens - 96)
-        sys_msg = {
-            "role": "system",
-            "content": (
-                "Summarize the conversation concisely into factual bullet points. "
-                "Preserve user goals, constraints, decisions, names, and code/file details."
-            ),
-        }
-
-        def _format_block(items: List[dict]) -> str:
-            return "\n\n".join(
-                f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}" for m in items
-            )
-
-        def _run_summary_call(transcript_text: str) -> str:
-            extra = f"\nFocus instructions: {instructions.strip()}" if instructions and instructions.strip() else ""
-            prompt_msgs = [
-                sys_msg,
-                {
-                    "role": "user",
-                    "content": (
-                        f"Summarize the following conversation turns concisely:{extra}\n\n"
-                        f"{transcript_text}"
-                    ),
-                },
-            ]
-            chunks = list(
-                self._stream_completion(
-                    prompt_msgs,
-                    max_tokens=summary_max_tokens,
-                    record_stats=False,
-                    temperature=0.2,
-                )
-            )
-            return "".join(chunks).strip()
-
-        chunks: List[List[dict]] = []
-        current_chunk: List[dict] = []
-        for msg in messages_to_summarize:
-            candidate = current_chunk + [msg]
-            candidate_msgs = [sys_msg, {"role": "user", "content": _format_block(candidate)}]
-            est_tokens = self._count_messages_tokens(candidate_msgs)["used"]
-            if current_chunk and est_tokens > chunk_budget:
-                chunks.append(current_chunk)
-                current_chunk = [msg]
-            else:
-                current_chunk = candidate
-        if current_chunk:
-            chunks.append(current_chunk)
-
-        running_summary = ""
-        for chunk in chunks:
-            text_block = _format_block(chunk)
-            if running_summary:
-                text_block = f"Previous summary:\n{running_summary}\n\nNext turns:\n{text_block}"
-            result = _run_summary_call(text_block)
-            if result:
-                running_summary = result
-
-        if not running_summary:
-            raise RuntimeError("Local compaction produced an empty summary")
-        return running_summary
-
-    def compact_history(
-        self,
-        instructions: Optional[str] = None,
-        *,
-        keep_recent_turns: int = 1,
-        exclude_trailing_user: bool = False,
-    ) -> Optional[dict]:
-        """Summarize earlier non-system turns locally into a condensed context block."""
-        if self.llm is None:
-            raise RuntimeError("Model is not loaded. Use /context <size> to reload.")
-
-        self._ensure_system_message()
-        start_idx = 1 if (self.messages and self.messages[0].get("role") == "system") else 0
-        non_system = list(self.messages[start_idx:])
-        if not non_system:
-            return None
-
-        tail: List[dict] = []
-        if exclude_trailing_user and non_system and non_system[-1].get("role") == "user":
-            tail.insert(0, non_system.pop())
-
-        keep_msgs = max(0, keep_recent_turns) * 2
-        if keep_msgs > 0 and len(non_system) > keep_msgs:
-            kept = non_system[-keep_msgs:]
-            to_compact = non_system[:-keep_msgs]
-        elif exclude_trailing_user:
-            kept = []
-            to_compact = non_system
-        elif len(non_system) >= 2:
-            kept = []
-            to_compact = non_system
-        else:
-            return None
-
-        if not to_compact:
-            return None
-        if (
-            exclude_trailing_user
-            and len(to_compact) == 2
-            and str(to_compact[0].get("content", "")).startswith("[Summary]\n")
-        ):
-            return None
-
-        tokens_before = self.count_tokens()["used"]
-        summary = self._summarize_messages_local(to_compact, instructions=instructions)
-
-        system_prefix = [dict(self.messages[0])] if start_idx == 1 else []
-        compacted_pair = [
-            {
-                "role": "user",
-                "content": f"[Summary]\n{summary}",
-            },
-            {
-                "role": "assistant",
-                "content": "Understood.",
-            },
-        ]
-        self.messages = system_prefix + compacted_pair + kept + tail
-        self._ensure_system_message()
-        self._sync_active_branch(touch=True)
-        tokens_after = self.count_tokens()["used"]
-        return {
-            "summarized_messages": len(to_compact),
-            "tokens_before": tokens_before,
-            "tokens_after": tokens_after,
-            "summary": summary,
-        }
-
-    def _drop_oldest_turn(self, *, protect_last: int = 1) -> bool:
-        """Drop the oldest non-system turn without touching system prompt or protected tail."""
-        self._ensure_system_message()
-        start_idx = 1 if (self.messages and self.messages[0].get("role") == "system") else 0
-        limit = len(self.messages) - max(0, protect_last)
-        if limit <= start_idx:
-            return False
-
-        first_role = self.messages[start_idx].get("role")
-        if (
-            first_role == "user"
-            and start_idx + 1 < limit
-            and self.messages[start_idx + 1].get("role") == "assistant"
-        ):
-            del self.messages[start_idx : start_idx + 2]
-        else:
-            del self.messages[start_idx]
-        return True
-
-    def _prepare_context_for_chat(self) -> None:
-        """Enforce ctx_policy before inference when prompt tokens exceed headroom."""
-        self.last_context_notice = None
-        self.last_prompt_notice = None
-        self._ensure_system_message()
-        info = self.count_tokens()
-        used = info["used"]
-        budget = self._prompt_budget()
-
-        if used <= budget:
-            return
-
-        if self.ctx_policy == "error":
-            raise ContextOverflowError(
-                f"Prompt uses {used} tokens, exceeding budget of {budget} "
-                f"(ctx_size={self.ctx_size}, reserve={self.ctx_size - budget})"
-            )
-
-        actions: List[str] = []
-        if self.ctx_policy == "compact":
-            compacted = None
-            try:
-                compacted = self.compact_history(
-                    keep_recent_turns=1,
-                    exclude_trailing_user=True,
-                )
-            except Exception:
-                compacted = None
-            if compacted is not None:
-                actions.append(f"compacted {compacted['summarized_messages']} earlier msgs")
-                info = self.count_tokens()
-                used = info["used"]
-
-            if used > budget:
-                try:
-                    compacted_all = self.compact_history(
-                        keep_recent_turns=0,
-                        exclude_trailing_user=True,
-                    )
-                except Exception:
-                    compacted_all = None
-                if compacted_all is not None:
-                    actions.append(
-                        f"compacted {compacted_all['summarized_messages']} remaining msgs"
-                    )
-                    info = self.count_tokens()
-                    used = info["used"]
-
-        dropped_turns = 0
-        while used > budget and self._drop_oldest_turn(protect_last=1):
-            dropped_turns += 1
-            info = self.count_tokens()
-            used = info["used"]
-
-        if dropped_turns > 0:
-            label = "turn" if dropped_turns == 1 else "turns"
-            actions.append(f"trimmed {dropped_turns} older {label}")
-
-        if used >= self.ctx_size:
-            raise ContextOverflowError(
-                f"Prompt uses {used} tokens, exceeding context window of {self.ctx_size} tokens"
-            )
-
-        if actions:
-            joined = "; ".join(actions)
-            self.last_context_notice = (
-                f"Context {joined} ({used}/{self.ctx_size} tokens)"
-            )
-        elif used > budget:
-            self.last_context_notice = (
-                f"Context near limit ({used}/{self.ctx_size} tokens; "
-                f"{self.ctx_size - used} remaining for generation)"
-            )
 
     def _stream_current_messages(
         self,
@@ -1848,125 +1106,6 @@ class ChatSession:
         self._apply_runtime_threads()
         return self.threads_batch
 
-    def to_dict(self) -> dict:
-        """Serialize session state to a JSON-compatible dictionary."""
-        self._ensure_system_message()
-        self._sync_active_branch()
-        return {
-            "version": 2,
-            "model_name": Path(self.model_path).name,
-            "model_path": self.model_path,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "tags": list(self.tags),
-            "current_branch": self.current_branch,
-            "ctx_size": self.ctx_size,
-            "ctx_policy": self.ctx_policy,
-            "threads": self.threads,
-            "threads_batch": self.threads_batch,
-            "batch_size": self.batch_size,
-            "ubatch_size": self.ubatch_size,
-            "kv_type": self.kv_type,
-            "mlock": self.mlock,
-            "flash_attn": self.flash_attn,
-            "numa": self.numa,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "top_k": self.top_k,
-            "min_p": self.min_p,
-            "repeat_penalty": self.repeat_penalty,
-            "max_tokens": self.max_tokens,
-            "seed": self.seed,
-            "chat_format": self.chat_format,
-            "show_speed": self.show_speed,
-            "markdown": self.markdown,
-            "preset": self.active_preset,
-            "system_prompt": self.system_prompt,
-            "char_prompt": self.char_prompt,
-            "stats": {
-                "total_turns": self.total_turns,
-                "total_completion_tokens": self.total_completion_tokens,
-                "total_gen_time_s": self.total_gen_time_s,
-            },
-            "messages": copy.deepcopy([dict(m) for m in self.messages]),
-            "branches": {
-                name: {
-                    "messages": copy.deepcopy([dict(m) for m in b.get("messages", [])]),
-                    "system_prompt": b.get("system_prompt"),
-                    "char_prompt": b.get("char_prompt"),
-                    "parent": b.get("parent"),
-                    "created_at": b.get("created_at", self.created_at),
-                    "updated_at": b.get("updated_at", self.updated_at),
-                }
-                for name, b in self.branches.items()
-            },
-        }
-
-    def to_markdown(self) -> str:
-        """Format conversation history as readable Markdown."""
-        lines = [
-            f"# clichat Session ({Path(self.model_path).name})",
-            "",
-            f"- Context Size: {self.ctx_size}",
-            f"- Branch: {self.current_branch}",
-        ]
-        if self.tags:
-            lines.append(f"- Tags: {', '.join(self.tags)}")
-        if self.system_prompt:
-            lines.append(f"- System Prompt: {self.system_prompt}")
-        if self.char_prompt:
-            lines.append(f"- Character Prompt: {self.char_prompt}")
-        lines.append("")
-
-        for msg in self.messages:
-            role = msg.get("role", "unknown").capitalize()
-            content = msg.get("content", "")
-            lines.append(f"## {role}")
-            lines.append("")
-            lines.append(content)
-            lines.append("")
-        return "\n".join(lines)
-
-    def save_session(self, path: Path, *, backup: Optional[bool] = None) -> None:
-        """Atomically save session to JSON (with .bak backup), or export Markdown if .md."""
-        is_md = path.suffix.lower() == ".md"
-        payload = (
-            self.to_markdown()
-            if is_md
-            else json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
-        )
-        use_backup = (not is_md) if backup is None else bool(backup)
-        atomic_write_text(
-            path,
-            payload,
-            encoding="utf-8",
-            backup=use_backup,
-            validate_backup_fn=None if is_md else _is_valid_session_json,
-        )
-
-    def _read_session_payload(self, path: Path) -> Tuple[dict, bool]:
-        """Load and validate JSON session dict from path, recovering from .bak if corrupted."""
-        primary_err: Optional[Exception] = None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("messages"), list):
-                return data, False
-            primary_err = ValueError("Invalid session file format")
-        except Exception as exc:
-            primary_err = exc
-
-        bak_path = get_backup_path(path)
-        if bak_path.is_file():
-            try:
-                bak_data = json.loads(bak_path.read_text(encoding="utf-8"))
-                if isinstance(bak_data, dict) and isinstance(bak_data.get("messages"), list):
-                    return bak_data, True
-            except Exception:
-                pass
-
-        assert primary_err is not None
-        raise primary_err
-
     def load_session(self, path: Path) -> dict:
         """
         Transactionally load session state from a JSON file (with .bak crash recovery).
@@ -2309,47 +1448,6 @@ class ChatSession:
             grammar=grammar,
         )
 
-    def _trim_tool_loop_context(self, convo: List[dict], budget: int) -> None:
-        """
-        Keep tool-loop messages inside budget without ever dropping system or initial user prompt.
-
-        Trims oldest intermediate assistant(tool_call) + tool/user(tool result) exchanges.
-        """
-        protected_prefix = 1 if (convo and convo[0].get("role") == "system") else 0
-        # Also protect the initial user prompt right after system.
-        if protected_prefix < len(convo) and convo[protected_prefix].get("role") == "user":
-            protected_prefix += 1
-
-        while len(convo) > protected_prefix + 2:
-            info = self._count_messages_tokens(convo)
-            if info["used"] <= budget:
-                return
-            if self.ctx_policy == "error":
-                raise ContextOverflowError(
-                    f"Tool loop uses {info['used']} tokens, exceeding budget of {budget} "
-                    f"(ctx_size={self.ctx_size})"
-                )
-            # Drop oldest intermediate assistant + following tool/user result entries.
-            del convo[protected_prefix]
-            while (
-                protected_prefix < len(convo)
-                and convo[protected_prefix].get("role") in ("tool", "user")
-                and (
-                    convo[protected_prefix].get("role") == "tool"
-                    or str(convo[protected_prefix].get("content", "")).startswith("[Tool result:")
-                )
-            ):
-                del convo[protected_prefix]
-
-        final_info = self._count_messages_tokens(convo)
-        if final_info["used"] >= self.ctx_size or (
-            self.ctx_policy == "error" and final_info["used"] > budget
-        ):
-            raise ContextOverflowError(
-                f"Prompt uses {final_info['used']} tokens, exceeding context window of "
-                f"{self.ctx_size} tokens"
-            )
-
     def _run_tool_loop(
         self,
         working_messages: List[dict],
@@ -2484,18 +1582,12 @@ class ChatSession:
                     final_text = output
                     break
 
-                if native_tools:
-                    convo.append({
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "name": name,
-                        "content": output,
-                    })
-                else:
-                    convo.append({
-                        "role": "user",
-                        "content": f"[Tool result: {name}]\n{output}\n\nContinue answering based on this result.",
-                    })
+                convo.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": sanitize_untrusted_tool_output(output),
+                })
 
             # Record round signature for cycle detection
             if round_call_sigs:

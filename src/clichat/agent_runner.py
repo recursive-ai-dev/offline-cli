@@ -37,7 +37,7 @@ from .parsers import (
     template_opens_thinking,
     ToolLoopDetector,
 )
-from .tools import model_supports_native_tools
+from .tools import model_supports_native_tools, sanitize_untrusted_tool_output
 
 
 @dataclass
@@ -193,13 +193,10 @@ def _completion_kwargs(session: ChatSession) -> Dict[str, Any]:
 
 
 def _append_tool_result(convo: List[Dict[str, Any]], native: bool, tc: Dict[str, Any], output: str) -> None:
-    if native:
-        convo.append({
-            "role": "tool", "tool_call_id": tc["id"],
-            "name": tc["name"], "content": output,
-        })
-    else:
-        convo.append({"role": "user", "content": f"[Tool result: {tc['name']}]\n{output}\n\nContinue."})
+    convo.append({
+        "role": "tool", "tool_call_id": tc["id"],
+        "name": tc["name"], "content": sanitize_untrusted_tool_output(output),
+    })
 
 
 def _final_summary(

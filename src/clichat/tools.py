@@ -1151,6 +1151,8 @@ _UNTRUSTED_CONTROL_TOKENS: Tuple[str, ...] = (
     "<|end_header_id|>", "<|turn>", "<turn|>", "<|start_of_turn>",
     "<|end_of_turn|>", "</s>", "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>",
     "&lt;|system|&gt;", "&lt;|user|&gt;", "&lt;|assistant|&gt;",
+    "<|system|>", "<|user|>", "<|assistant|>",
+    "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
     "<|endoftext|>", "<|python_tag|>", "<|tool_call>", "<|tool_call|>",
     "```", "```tool_call", "```json",
 )
@@ -1272,7 +1274,18 @@ def collect_response_with_tool_calls(stream_or_dict: Any) -> Tuple[str, List[Dic
                         slot["id"] = str(tc["id"])
                     fn = tc.get("function") or {}
                     if fn.get("name"):
-                        slot["name"] += str(fn["name"])
+                        incoming_name = str(fn["name"])
+                        current_name = slot["name"]
+                        if not current_name:
+                            slot["name"] = incoming_name
+                        elif not (
+                            current_name == incoming_name
+                            or current_name.endswith(incoming_name)
+                            or incoming_name.startswith(current_name)
+                        ):
+                            slot["name"] = current_name + incoming_name
+                        elif incoming_name.startswith(current_name):
+                            slot["name"] = incoming_name
                     if fn.get("arguments"):
                         slot["raw_args"] += str(fn["arguments"])
         finally:

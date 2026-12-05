@@ -127,10 +127,16 @@ def _is_cli_explicit(ctx: Optional[typer.Context], param_name: str) -> bool:
 def _load_user_config_or_exit(diag: Console) -> Dict[str, Any]:
     """Load ~/.config/clichat/config.toml (respecting CLICHAT_CONFIG) or exit on error."""
     try:
-        return load_config()
+        config = load_config()
     except Exception as e:
         diag.print(f"[red]Failed to load config:[/red] {escape(str(e))}")
         raise typer.Exit(1)
+    for warning in config.get("warnings", []):
+        diag.print(
+            f"[yellow]Config warning:[/yellow] unknown key "
+            f"'{escape(str(warning))}' in {escape(str(config.get('path')))}"
+        )
+    return config
 
 
 def _resolve_model_dir(
@@ -450,7 +456,7 @@ def _build_session_from_settings(
 ) -> ChatSession:
     """Construct a ChatSession from resolved settings with consistent error reporting."""
     try:
-        return ChatSession(
+        session = ChatSession(
             model_path=str(model_path),
             ctx_size=settings["ctx_size"],
             threads=settings["threads"],
@@ -474,6 +480,8 @@ def _build_session_from_settings(
             ctx_policy=settings["ctx_policy"],
             markdown=settings["markdown"],
         )
+        session.ctx_warn_pct = int(settings.get("ctx_warn_pct", 85))
+        return session
     except Exception as e:
         diag.print(f"[red]Failed to load model:[/red] {escape(str(e))}")
         raise typer.Exit(1)
@@ -618,6 +626,8 @@ def _generate_image_with_feedback(
 _CLI_PARAM_NAMES = {
     "temperature": "temp",
     "show_speed": "speed",
+    "rag_index": "index",
+    "rag_embed_model": "embed_model",
 }
 
 
@@ -1342,26 +1352,51 @@ def chat(
             "chat_format": chat_format,
             "show_speed": speed,
             "markdown": markdown,
+            "rag_index": index,
+            "rag_top_k": rag_top_k,
+            "rag_embed_model": embed_model,
+            "tools": tools,
+            "tools_root": tools_root,
         },
         diag=console,
     )
 
+    effective_index = index if _is_cli_explicit(ctx, "index") else resolved.get("rag_index")
+    effective_rag_top_k = (
+        rag_top_k
+        if _is_cli_explicit(ctx, "rag_top_k")
+        else int(resolved.get("rag_top_k") or rag_top_k)
+    )
+    effective_embed_model = (
+        embed_model
+        if _is_cli_explicit(ctx, "embed_model")
+        else resolved.get("rag_embed_model")
+    )
+    effective_tools = (
+        tools if _is_cli_explicit(ctx, "tools") else bool(resolved.get("tools"))
+    )
+    effective_tools_root = (
+        tools_root
+        if _is_cli_explicit(ctx, "tools_root")
+        else resolved.get("tools_root")
+    )
+
     effective_dir = _resolve_model_dir(model_dir, ctx, config)
     manager = get_model_manager(effective_dir)
-    if index is not None:
+    if effective_index is not None:
         try:
-            idx_path = resolve_index_path(index)
+            idx_path = resolve_index_path(str(effective_index))
         except ValueError as e:
             console.print(f"[red]{escape(str(e))}[/red]")
             raise typer.Exit(1)
         if not idx_path.is_file():
-            console.print(f"[red]RAG index not found:[/red] {escape(index)}")
+            console.print(f"[red]RAG index not found:[/red] {escape(str(effective_index))}")
             raise typer.Exit(1)
 
     embed_model_path: Optional[str] = None
-    if embed_model is not None:
+    if effective_embed_model is not None:
         try:
-            embed_model_path = str(manager.resolve_model(embed_model))
+            embed_model_path = str(manager.resolve_model(str(effective_embed_model)))
         except (ValueError, FileNotFoundError) as e:
             console.print(f"[red]{escape(str(e))}[/red]")
             raise typer.Exit(1)
@@ -1402,14 +1437,14 @@ def chat(
         )
         cs.show_speed = bool(resolved["show_speed"])
         cs.active_preset = resolved.get("preset")
-        if index is not None:
-            cs.rag_index = index.strip()
+        if effective_index is not None:
+            cs.rag_index = str(effective_index).strip()
             cs.rag_enabled = True
-        cs.rag_top_k = max(1, rag_top_k)
+        cs.rag_top_k = max(1, int(effective_rag_top_k))
         cs.rag_embed_model = embed_model_path
-        cs.tools_enabled = bool(tools)
-        if tools_root is not None:
-            cs.tools_root = tools_root.expanduser().resolve()
+        cs.tools_enabled = bool(effective_tools)
+        if effective_tools_root is not None:
+            cs.tools_root = Path(effective_tools_root).expanduser().resolve()
 
         params = cs.get_params()
         fmt_label = params.get("chat_format") or "auto"
@@ -1885,8 +1920,10 @@ def ask(
                 console.print()
             if stats and chat_session.last_stats:
                 s = chat_session.last_stats
+                prompt_tokens = s.get("prompt_tokens")
+                prompt_label = f"{prompt_tokens} prompt tok | " if prompt_tokens else ""
                 err_console.print(
-                    f"[dim]({s['completion_tokens']} tok | "
+                    f"[dim]({prompt_label}{s['completion_tokens']} tok | "
                     f"TTFT {s['ttft_s']:.2f}s | "
                     f"{s['tokens_per_sec']:.1f} tok/s | "
                     f"total {s['total_time_s']:.2f}s)[/dim]"
@@ -2158,8 +2195,10 @@ def _print_turn_notices(session: ChatSession) -> None:
         console.print(f"[dim]{escape(session.last_context_notice)}[/dim]")
     if session.show_speed and session.last_stats:
         stats = session.last_stats
+        prompt_tokens = stats.get("prompt_tokens")
+        prompt_label = f"{prompt_tokens} prompt tok | " if prompt_tokens else ""
         console.print(
-            f"[dim]({stats['completion_tokens']} tok | "
+            f"[dim]({prompt_label}{stats['completion_tokens']} tok | "
             f"TTFT {stats['ttft_s']:.2f}s | "
             f"{stats['tokens_per_sec']:.1f} tok/s)[/dim]"
         )
@@ -2245,11 +2284,22 @@ def _handle_command(
     if cmd_name == "branches":
         _handle_branches(session)
         return False
+    if cmd_name in ("branch-rename", "rename-branch"):
+        _handle_branch_rename(session, cmd_args)
+        return False
+    if cmd_name in ("branch-delete", "delete-branch"):
+        _handle_branch_delete(session, cmd_args)
+        return False
     if cmd_name == "switch":
         _handle_switch(session, cmd_args)
         return False
     if cmd_name == "tag":
         _handle_tag(session, cmd_args)
+        return False
+    if cmd_name == "pin":
+        session.pinned = not session.pinned
+        state = "pinned" if session.pinned else "unpinned"
+        console.print(f"[green]Session {state}[/green]")
         return False
     if cmd_name == "attach":
         _handle_attach(session, cmd_args)
@@ -2349,6 +2399,8 @@ def _show_help() -> None:
         "  [cyan]/fork <name>[/cyan]            Fork current conversation into a new branch\n"
         "  [cyan]/branches[/cyan]               List branches in the current session\n"
         "  [cyan]/switch <name>[/cyan]          Switch to another conversation branch\n"
+        "  [cyan]/branch-rename <old> <new>[/cyan] Rename a conversation branch\n"
+        "  [cyan]/branch-delete <name>[/cyan]   Delete a non-active branch\n"
         "  [cyan]/clear[/cyan]                  Clear conversation history\n\n"
         "[bold]Prompts & Attachments:[/bold]\n"
         "  [cyan]/prompts[/cyan]                List named prompt profiles in prompts dir\n"
@@ -2375,6 +2427,7 @@ def _show_help() -> None:
         "Toggle/view generation speed stats (/stats to view)\n\n"
         "[bold]Sessions:[/bold]\n"
         "  [cyan]/tag \\[tags...|clear][/cyan]   View or update session tags\n"
+        "  [cyan]/pin[/cyan]                    Pin or unpin this session in the load list\n"
         "  [cyan]/save <name|path>[/cyan]       Save session JSON (or export .md transcript)\n"
         "  [cyan]/load \\[name|search <q>][/cyan] List, search/filter, or load saved sessions\n"
         "  [cyan]/recover \\[discard][/cyan]     Restore or discard crash-recovery snapshot",
@@ -2511,6 +2564,32 @@ def _handle_set(session: ChatSession, args: str) -> None:
             console.print(f"[red]{escape(str(e))}[/red]")
             return
         console.print(f"[green]Set ctx_policy = {escape(applied_policy)}[/green]")
+        return
+
+    reload_settings = {
+        "batch_size": ("batch size", session.set_batch_size),
+        "batch-size": ("batch size", session.set_batch_size),
+        "ubatch_size": ("micro-batch size", session.set_ubatch_size),
+        "ubatch-size": ("micro-batch size", session.set_ubatch_size),
+        "mlock": ("mlock", session.set_mlock),
+        "numa": ("NUMA policy", session.set_numa),
+    }
+    if param in reload_settings:
+        label, setter = reload_settings[param]
+        console.print(
+            f"[yellow]Setting {label} to {escape(value_str)} and reloading model...[/yellow]"
+        )
+        try:
+            if param == "mlock":
+                applied_value = setter(_parse_bool_toggle(value_str))
+            elif param in ("batch_size", "batch-size", "ubatch_size", "ubatch-size"):
+                applied_value = setter(int(value_str))
+            else:
+                applied_value = setter(value_str)
+        except Exception as e:
+            console.print(f"[red]Failed to set {label}:[/red] {escape(str(e))}")
+            return
+        console.print(f"[green]Set {escape(param)} = {escape(str(applied_value))}[/green]")
         return
 
     if param in ("markdown", "md"):
@@ -3073,6 +3152,34 @@ def _handle_fork(session: ChatSession, args: str) -> None:
         f"[green]Forked '{escape(old_branch)}' -> '{escape(new_branch)}' "
         f"(now on '{escape(new_branch)}')[/green]"
     )
+
+
+def _handle_branch_rename(session: ChatSession, args: str) -> None:
+    """Handle /branch-rename <old> <new> to rename a conversation branch."""
+    parts = args.split()
+    if len(parts) != 2:
+        console.print("[red]Usage: /branch-rename <old_name> <new_name>[/red]")
+        return
+    try:
+        renamed = session.rename_branch(parts[0], parts[1])
+    except ValueError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        return
+    console.print(f"[green]Renamed branch to '{escape(renamed)}'[/green]")
+
+
+def _handle_branch_delete(session: ChatSession, args: str) -> None:
+    """Handle /branch-delete <name> to remove a non-active conversation branch."""
+    name = args.strip()
+    if not name:
+        console.print("[red]Usage: /branch-delete <name>[/red]")
+        return
+    try:
+        deleted = session.delete_branch(name)
+    except ValueError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        return
+    console.print(f"[green]Deleted branch '{escape(deleted)}'[/green]")
 
 
 def _handle_branches(session: ChatSession) -> None:
@@ -3913,6 +4020,7 @@ def _render_saved_sessions(sessions: List[Dict[str, Any]], *, title: str = "Save
     lines: List[str] = []
     for item in sessions:
         tags_str = f" [magenta]#{escape(' #'.join(item['tags']))}[/magenta]" if item["tags"] else ""
+        pin_note = " [yellow][pinned][/yellow]" if item.get("pinned") else ""
         branch_count = len(item["branch_names"])
         branch_note = f", {branch_count} branches" if branch_count > 1 else ""
         ts = item["updated_at"][:16].replace("T", " ") if item["updated_at"] else ""
@@ -3920,7 +4028,7 @@ def _render_saved_sessions(sessions: List[Dict[str, Any]], *, title: str = "Save
         if ts:
             meta += f" | {ts}"
         lines.append(
-            f"  [cyan]{escape(item['stem'])}[/cyan]{tags_str} [dim]({escape(meta)})[/dim]\n"
+            f"  [cyan]{escape(item['stem'])}[/cyan]{pin_note}{tags_str} [dim]({escape(meta)})[/dim]\n"
             f"    [dim]{escape(item['preview'])}[/dim]"
         )
     console.print(Panel("\n".join(lines), title=title, border_style="blue"))
@@ -4024,13 +4132,17 @@ def _list_saved_session_records() -> List[Dict[str, Any]]:
                 "created_at": "",
                 "updated_at": "",
                 "tags": [],
+                "pinned": False,
                 "current_branch": "main",
                 "branch_names": ["main"],
                 "message_count": 0,
                 "preview": "(unreadable session)",
                 "searchable": f.stem.lower(),
             })
-    records.sort(key=lambda r: (r["updated_at"], r["stem"].lower()), reverse=True)
+    records.sort(
+        key=lambda r: (bool(r.get("pinned")), r["updated_at"], r["stem"].lower()),
+        reverse=True,
+    )
     return records
 
 
@@ -4150,8 +4262,10 @@ def _handle_speed(session: ChatSession, args: str, *, toggle_when_empty: bool) -
         if session.total_gen_time_s > 0
         else 0.0
     )
+    prompt_tokens = last.get("prompt_tokens")
+    prompt_label = f"{prompt_tokens} prompt tok | " if prompt_tokens else ""
     console.print(Panel(
-        f"[cyan]Last Turn:[/cyan] {last['completion_tokens']} tokens in "
+        f"[cyan]Last Turn:[/cyan] {prompt_label}{last['completion_tokens']} tokens in "
         f"{last['total_time_s']:.2f}s "
         f"(TTFT {last['ttft_s']:.2f}s | {last['tokens_per_sec']:.1f} tok/s)\n"
         f"[cyan]Session:[/cyan] {session.total_turns} turns, "

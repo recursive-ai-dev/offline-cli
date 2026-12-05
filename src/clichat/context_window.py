@@ -205,6 +205,16 @@ class ContextWindowMixin:
         budget = self._prompt_budget()
 
         if used <= budget:
+            warn_pct = getattr(self, "ctx_warn_pct", 85)
+            try:
+                warn_pct = max(1, min(100, int(warn_pct)))
+            except (TypeError, ValueError):
+                warn_pct = 85
+            if used >= (budget * warn_pct) // 100:
+                self.last_context_notice = (
+                    f"Context near limit ({used}/{self.ctx_size} tokens; "
+                    f"{self.ctx_size - used} remaining for generation)"
+                )
             return
 
         if self.ctx_policy == "error":
@@ -291,14 +301,14 @@ class ContextWindowMixin:
                 )
             # Drop oldest intermediate assistant + following tool/user result entries.
             del convo[protected_prefix]
-            while (
-                protected_prefix < len(convo)
-                and convo[protected_prefix].get("role") in ("tool", "user")
-                and (
-                    convo[protected_prefix].get("role") == "tool"
-                    or str(convo[protected_prefix].get("content", "")).startswith("[Tool result:")
-                )
-            ):
+            while protected_prefix < len(convo):
+                entry = convo[protected_prefix]
+                role = entry.get("role")
+                if role != "tool" and not (
+                    role == "user"
+                    and str(entry.get("content", "")).startswith("[Tool result:")
+                ):
+                    break
                 del convo[protected_prefix]
 
         final_info = self._count_messages_tokens(convo)

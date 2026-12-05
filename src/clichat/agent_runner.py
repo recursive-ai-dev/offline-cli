@@ -33,11 +33,16 @@ from .agent_tools import (
 )
 from .chat import ChatSession
 from .parsers import (
+    CONTINUE_NUDGE,
+    looks_unfinished,
     StreamingReasoningParser,
     template_opens_thinking,
     ToolLoopDetector,
 )
 from .tools import model_supports_native_tools, sanitize_untrusted_tool_output
+
+
+DONE_MARKER = "[TASK_COMPLETE]"
 
 
 @dataclass
@@ -275,6 +280,16 @@ def run_agent_turn(
         else:
             convo.insert(0, {"role": "system", "content": tool_note})
 
+    autopilot_note = (
+        "AUTOPILOT: Work autonomously until the whole task is done. Never stop to "
+        "narrate a plan or after a single tool call; keep calling tools. Only when "
+        f"everything is complete, give the final answer ending with {DONE_MARKER} on its own line."
+    )
+    if convo and convo[0].get("role") == "system":
+        convo[0] = {**convo[0], "content": f"{convo[0]['content']}\n\n{autopilot_note}"}
+    else:
+        convo.insert(0, {"role": "system", "content": autopilot_note})
+
     budget = session._prompt_budget(session.max_tokens)
     t_first: Optional[float] = None
     total_thinking: List[str] = []
@@ -282,6 +297,8 @@ def run_agent_turn(
     stop_reason = "completed"
     rounds_run = 0
     consecutive_empty = 0
+    consecutive_nudges = 0
+    last_round_denied = False
     tools_executed = 0
     tools_denied = 0
     activity: List[Dict[str, Any]] = []
@@ -292,8 +309,6 @@ def run_agent_turn(
             if cancel_event is not None and cancel_event.is_set():
                 stop_reason = "cancelled"
                 break
-            if deadline is not None and time.monotonic() >= t_start + (deadline - t_start):
-                pass  # (deadline handled below via perf_counter for consistency)
             if deadline is not None and time.perf_counter() >= deadline:
                 stop_reason = "time_budget"
                 break
@@ -341,9 +356,19 @@ def run_agent_turn(
                                    "Continue with the task or provide your final answer.",
                     })
                     continue
-                final_content = visible_text
+                done = DONE_MARKER in visible_text
+                if (not done and not last_round_denied and round_idx < max_rounds
+                        and consecutive_nudges < 4
+                        and (tools_executed or looks_unfinished(visible_text))):
+                    consecutive_nudges += 1
+                    if visible_text.strip():
+                        convo.append({"role": "assistant", "content": visible_text})
+                    convo.append({"role": "user", "content": CONTINUE_NUDGE})
+                    continue
+                final_content = visible_text.replace(DONE_MARKER, "").rstrip()
                 break
             consecutive_empty = 0
+            consecutive_nudges = 0
 
             if native_tools:
                 convo.append({
@@ -370,6 +395,7 @@ def run_agent_turn(
                 })
 
             round_call_sigs: List[str] = []
+            round_denied = 0
             halt_reason: Optional[str] = None
             for tc_idx, tc in enumerate(calls):
                 if cancel_event is not None and cancel_event.is_set():
@@ -427,6 +453,7 @@ def run_agent_turn(
                     tools_executed += 1
                 else:
                     tools_denied += 1
+                    round_denied += 1
                 activity.append({
                     "round": round_idx, "name": name, "summary": summary,
                     "approved": approved,
@@ -450,6 +477,7 @@ def run_agent_turn(
 
                 _append_tool_result(convo, native_tools, tc, output)
 
+            last_round_denied = bool(calls) and round_denied == len(calls)
             if round_call_sigs:
                 loop_detector.record_round(tuple(round_call_sigs))
             if halt_reason is not None:

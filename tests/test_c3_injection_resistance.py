@@ -18,6 +18,21 @@ def test_sanitize_untrusted_tool_output_neutralizes_control_tokens():
     assert "\u200b" in out
 
 
+def test_raw_chat_template_tokens_are_sanitized():
+    raw_tokens = (
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    )
+    out = sanitize_untrusted_tool_output(" ".join(raw_tokens))
+    for tok in raw_tokens:
+        assert tok not in out, f"token still present: {tok!r}"
+
+
 def test_sanitize_untrusted_tool_output_preserves_normal_text():
     text = "line one\nline two with 1+1"
     assert sanitize_untrusted_tool_output(text) == text

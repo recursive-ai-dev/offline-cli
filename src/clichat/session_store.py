@@ -148,6 +148,7 @@ def inspect_session_file(path: Path) -> Optional[Dict[str, Any]]:
         "created_at": created_at,
         "updated_at": updated_at,
         "tags": tags,
+        "pinned": bool(data.get("pinned")),
         "current_branch": str(data.get("current_branch") or "main"),
         "branch_names": branch_names,
         "message_count": len(messages),
@@ -295,6 +296,47 @@ class SessionStoreMixin:
             "char_prompt": self.char_prompt,
         }
 
+    def rename_branch(self, name: str, new_name: str) -> str:
+        """Rename a branch and reparent any children onto the new name."""
+        old = _validate_branch_name(name)
+        new = _validate_branch_name(new_name)
+        self._sync_active_branch()
+        if old not in self.branches:
+            raise ValueError(f"Branch '{old}' not found")
+        if new == old:
+            return new
+        if new in self.branches:
+            raise ValueError(f"Branch '{new}' already exists")
+
+        record = self.branches.pop(old)
+        for branch in self.branches.values():
+            if branch.get("parent") == old:
+                branch["parent"] = new
+        now = _utc_now_iso()
+        record["updated_at"] = now
+        self.branches[new] = record
+        if self.current_branch == old:
+            self.current_branch = new
+        self.updated_at = now
+        return new
+
+    def delete_branch(self, name: str) -> str:
+        """Delete a non-active branch, reparenting its children onto its parent."""
+        target = _validate_branch_name(name)
+        self._sync_active_branch()
+        if target == self.current_branch:
+            raise ValueError(f"Cannot delete the active branch '{target}'")
+        if target not in self.branches:
+            raise ValueError(f"Branch '{target}' not found")
+
+        parent = self.branches[target].get("parent")
+        for branch in self.branches.values():
+            if branch.get("parent") == target:
+                branch["parent"] = parent
+        del self.branches[target]
+        self.updated_at = _utc_now_iso()
+        return target
+
     def list_branches(self) -> List[Dict[str, Any]]:
         """List all branches in this session with metadata and preview."""
         self._sync_active_branch()
@@ -329,9 +371,11 @@ class SessionStoreMixin:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "tags": list(self.tags),
+            "pinned": bool(self.pinned),
             "current_branch": self.current_branch,
             "ctx_size": self.ctx_size,
             "ctx_policy": self.ctx_policy,
+            "ctx_warn_pct": self.ctx_warn_pct,
             "threads": self.threads,
             "threads_batch": self.threads_batch,
             "batch_size": self.batch_size,
@@ -353,6 +397,13 @@ class SessionStoreMixin:
             "preset": self.active_preset,
             "system_prompt": self.system_prompt,
             "char_prompt": self.char_prompt,
+            "pending_attachments": copy.deepcopy(list(self.pending_attachments)),
+            "rag_index": self.rag_index,
+            "rag_enabled": self.rag_enabled,
+            "rag_top_k": self.rag_top_k,
+            "rag_embed_model": self.rag_embed_model,
+            "tools_enabled": self.tools_enabled,
+            "tools_root": str(self.tools_root),
             "stats": {
                 "total_turns": self.total_turns,
                 "total_completion_tokens": self.total_completion_tokens,
@@ -367,13 +418,16 @@ class SessionStoreMixin:
                     "parent": b.get("parent"),
                     "created_at": b.get("created_at", self.created_at),
                     "updated_at": b.get("updated_at", self.updated_at),
+                    "pending_attachments": copy.deepcopy(
+                        list(b.get("pending_attachments") or [])
+                    ),
                 }
                 for name, b in self.branches.items()
             },
         }
 
-    def to_markdown(self) -> str:
-        """Format conversation history as readable Markdown."""
+    def to_markdown(self, *, include_branches: bool = False) -> str:
+        """Format conversation history as readable Markdown, optionally with all branches."""
         lines = [
             f"# clichat Session ({Path(self.model_path).name})",
             "",
@@ -395,6 +449,24 @@ class SessionStoreMixin:
             lines.append("")
             lines.append(content)
             lines.append("")
+
+        if include_branches:
+            self._sync_active_branch()
+            for name in sorted(self.branches):
+                if name == self.current_branch:
+                    continue
+                branch = self.branches[name]
+                lines.extend(["", f"# Branch: {name}", ""])
+                parent = branch.get("parent")
+                lines.append(f"- Parent: {parent or '(none)'}")
+                lines.append("")
+                for msg in branch.get("messages", []):
+                    role = msg.get("role", "unknown").capitalize()
+                    content = msg.get("content", "")
+                    lines.append(f"## {role}")
+                    lines.append("")
+                    lines.append(content)
+                    lines.append("")
         return "\n".join(lines)
 
     def save_session(self, path: Path, *, backup: Optional[bool] = None) -> None:

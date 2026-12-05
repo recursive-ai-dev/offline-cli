@@ -147,12 +147,18 @@ class StreamingReasoningParser:
         self._buf += chunk
         if self._at_start:
             # Some models emit a redundant <think> even when prompt opened it.
-            # Check for any think-open tag prefix (not just 12-char heuristic).
+            # Buffer a partial opening tag so it cannot leak as thinking text.
             lead = self._buf.lstrip()
+            if not lead:
+                return []
+            matched = False
             for tag in _THINK_OPEN_TAGS:
                 if lead.startswith(tag):
                     self._buf = lead[len(tag) :]
+                    matched = True
                     break
+            if not matched and any(tag.startswith(lead) for tag in _THINK_OPEN_TAGS):
+                return []
             self._at_start = False
 
         events: List[Tuple[str, str]] = []
@@ -627,3 +633,25 @@ class ToolLoopDetector:
                 return True
 
         return False
+
+
+_UNFINISHED_RE = re.compile(
+    r"(?:\b(?:let me|i(?:'ll| will| am going to|'m going to)|now i(?:'ll| will)?|next,? i(?:'ll| will)?|"
+    r"first,? i(?:'ll| will)?|going to)\b[^.!?]*[.:]?\s*$)",
+    re.IGNORECASE,
+)
+
+CONTINUE_NUDGE = (
+    "You did not make a tool call. If the task is not finished, continue by calling "
+    "the next tool now without further commentary. Only if everything is finished, "
+    "give your final answer ending with [TASK_COMPLETE] on its own line."
+)
+
+
+def looks_unfinished(text: str) -> bool:
+    """Heuristic: the final message announces an action instead of completing the task."""
+    tail = (text or "").strip()
+    if not tail:
+        return False
+    last = tail.splitlines()[-1][-300:]
+    return bool(_UNFINISHED_RE.search(last))

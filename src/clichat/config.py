@@ -3,7 +3,7 @@
 import copy
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -52,6 +52,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "model": None,
     "ctx_size": 4096,
     "ctx_policy": "trim",
+    "ctx_warn_pct": 85,
     "threads": 0,
     "threads_batch": 0,
     "batch_size": 512,
@@ -81,6 +82,23 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "image_sampler": "default",
     "image_scheduler": "default",
     "image_negative_prompt": "",
+    "rag_index": None,
+    "rag_top_k": 4,
+    "rag_embed_model": None,
+    "tools": False,
+    "tools_root": None,
+}
+
+_CONFIG_SECTION_KEYS: Dict[str, Dict[str, str]] = {
+    "rag": {
+        "index": "rag_index",
+        "top_k": "rag_top_k",
+        "embed_model": "rag_embed_model",
+    },
+    "tools": {
+        "enabled": "tools",
+        "root": "tools_root",
+    },
 }
 
 _KEY_ALIASES: Dict[str, str] = {
@@ -182,8 +200,17 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
             for k, v in section.items():
                 merged_raw[_normalize_key(str(k))] = v
 
+    for section_name, section_keys in _CONFIG_SECTION_KEYS.items():
+        section = data.get(section_name)
+        if section is not None:
+            if not isinstance(section, dict):
+                raise ValueError(f"Config section [{section_name}] must be a table")
+            for k, v in section.items():
+                normalized = _normalize_key(str(k))
+                merged_raw[section_keys.get(normalized, f"{section_name}_{normalized}")] = v
+
     for k, v in data.items():
-        if k in ("defaults", "sampling", "presets"):
+        if k in ("defaults", "sampling", "presets", *_CONFIG_SECTION_KEYS):
             continue
         merged_raw[_normalize_key(str(k))] = v
 
@@ -191,12 +218,15 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
     for key, val in merged_raw.items():
         if key not in DEFAULT_SETTINGS:
             continue
-        if key in ("model_dir", "image_output_dir"):
+        if key in ("model_dir", "image_output_dir", "tools_root"):
             if val is not None:
                 if not isinstance(val, str) or not val.strip():
                     raise ValueError(f"Config '{key}' must be a non-empty string")
                 defaults[key] = Path(val).expanduser()
-        elif key in ("model", "system", "char", "chat_format", "preset"):
+        elif key in (
+            "model", "system", "char", "chat_format", "preset",
+            "rag_index", "rag_embed_model",
+        ):
             if val is None:
                 defaults[key] = None
             elif isinstance(val, str):
@@ -214,13 +244,20 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"Config '{key}' must be a string")
             defaults[key] = val.strip().lower()
+        elif key == "ctx_warn_pct":
+            if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= 100:
+                raise ValueError("Config 'ctx_warn_pct' must be an integer between 1 and 100")
+            defaults[key] = int(val)
         elif key == "numa":
             defaults[key] = _normalize_numa_config(val)
-        elif key in ("mlock", "flash_attn", "show_speed", "markdown"):
+        elif key in ("mlock", "flash_attn", "show_speed", "markdown", "tools"):
             if not isinstance(val, bool):
                 raise ValueError(f"Config '{key}' must be a boolean")
             defaults[key] = val
-        elif key in ("ctx_size", "threads", "threads_batch", "batch_size", "ubatch_size", "top_k", "seed", "image_steps"):
+        elif key in (
+            "ctx_size", "threads", "threads_batch", "batch_size", "ubatch_size",
+            "top_k", "seed", "image_steps", "rag_top_k",
+        ):
             if isinstance(val, bool) or not isinstance(val, int):
                 raise ValueError(f"Config '{key}' must be an integer")
             defaults[key] = int(val)
@@ -253,6 +290,43 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
     return defaults
 
 
+def _collect_unknown_config_keys(data: Dict[str, Any]) -> List[str]:
+    """Return dotted names of config keys that will be ignored by the loader."""
+    unknown: List[str] = []
+
+    for section_name in ("defaults", "sampling"):
+        section = data.get(section_name)
+        if isinstance(section, dict):
+            for raw_key in section:
+                if _normalize_key(str(raw_key)) not in DEFAULT_SETTINGS:
+                    unknown.append(f"{section_name}.{raw_key}")
+
+    for section_name, section_keys in _CONFIG_SECTION_KEYS.items():
+        section = data.get(section_name)
+        if isinstance(section, dict):
+            for raw_key in section:
+                normalized = _normalize_key(str(raw_key))
+                if section_keys.get(normalized, f"{section_name}_{normalized}") not in DEFAULT_SETTINGS:
+                    unknown.append(f"{section_name}.{raw_key}")
+
+    for raw_key in data:
+        if raw_key in ("defaults", "sampling", "presets", *_CONFIG_SECTION_KEYS):
+            continue
+        if _normalize_key(str(raw_key)) not in DEFAULT_SETTINGS:
+            unknown.append(str(raw_key))
+
+    raw_presets = data.get("presets")
+    if isinstance(raw_presets, dict):
+        for preset_name, body in raw_presets.items():
+            if not isinstance(body, dict):
+                continue
+            for raw_key in body:
+                if _normalize_key(str(raw_key)) not in _PRESET_ALLOWED_KEYS:
+                    unknown.append(f"presets.{preset_name}.{raw_key}")
+
+    return sorted(set(unknown))
+
+
 def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     """
     Load user configuration and presets from config.toml.
@@ -265,7 +339,13 @@ def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     presets: Dict[str, Dict[str, Any]] = copy.deepcopy(BUILTIN_PRESETS)
 
     if not path.exists():
-        return {"path": path, "exists": False, "defaults": {}, "presets": presets}
+        return {
+            "path": path,
+            "exists": False,
+            "defaults": {},
+            "presets": presets,
+            "warnings": [],
+        }
 
     if tomllib is None:
         raise RuntimeError(
@@ -302,6 +382,7 @@ def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
         "exists": True,
         "defaults": defaults,
         "presets": presets,
+        "warnings": _collect_unknown_config_keys(data),
     }
 
 
@@ -366,6 +447,7 @@ def render_default_config_toml() -> str:
         "# model = \"Llama-3.2-3B-Instruct-Q4_K_M.gguf\"\n"
         "ctx_size = 4096\n"
         "ctx_policy = \"trim\"       # error | trim | compact\n"
+        "ctx_warn_pct = 85         # show a notice above this % of the prompt budget\n"
         "threads = 0               # 0 = auto\n"
         "threads_batch = 0         # 0 = auto\n"
         "batch_size = 512\n"
@@ -392,6 +474,15 @@ def render_default_config_toml() -> str:
         "# top_k = 60\n"
         "# min_p = 0.02\n"
         "# repeat_penalty = 1.15\n\n"
+        "# Optional offline RAG defaults:\n"
+        "# [rag]\n"
+        "# index = \"my-project\"     # built index name\n"
+        "# top_k = 4\n"
+        "# embed_model = \"nomic-embed-text.gguf\"\n\n"
+        "# Optional sandboxed local tools defaults:\n"
+        "# [tools]\n"
+        "# enabled = false\n"
+        "# root = \"~/projects/my-app\"\n\n"
         "# Optional image-generation GGUF defaults:\n"
         "# image_output_dir = \"~/Pictures/clichat\"\n"
         "# image_width = 512\n"

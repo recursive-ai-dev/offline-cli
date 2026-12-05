@@ -147,7 +147,7 @@ def test_run_agent_turn_with_tool_call_and_thinking():
             {"choices": [{"delta": {"content": '<tool_call><function=calc><parameter=expression>6*7</parameter></function></tool_call>'}}]},
         ]),
         iter([
-            {"choices": [{"delta": {"content": "<think>done</think>The answer is 42."}}]},
+            {"choices": [{"delta": {"content": "<think>done</think>The answer is 42.\n[TASK_COMPLETE]"}}]},
         ]),
     ]
 
@@ -271,7 +271,7 @@ def test_run_agent_turn_autonomous_multi_round_and_empty_nudge(tmp_path: Path):
         [{"choices": [{"delta": {"content": '<tool_call>{"name":"calc","arguments":{"expression":"2+2"}}</tool_call>'}}]}],
         [{"choices": [{"delta": {"content": "   "}}]}],  # empty -> should nudge
         [{"choices": [{"delta": {"content": '<tool_call>{"name":"calc","arguments":{"expression":"4*3"}}</tool_call>'}}]}],
-        [{"choices": [{"delta": {"content": "Final result is 12."}}]}],
+        [{"choices": [{"delta": {"content": "Final result is 12. [TASK_COMPLETE]"}}]}],
     ]
 
     class FakeLLM:

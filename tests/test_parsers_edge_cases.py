@@ -59,6 +59,21 @@ def test_streaming_parser_buffers_partial_channel_tag():
     assert "content" in kinds
 
 
+def test_streaming_parser_buffers_partial_redundant_tag_at_start():
+    parser = StreamingReasoningParser(initial_in_thinking=True)
+    events = []
+    events.extend(parser.feed("<|chan"))
+    # A partial redundant opening tag must not leak as thinking text.
+    assert events == []
+    events.extend(parser.feed("nel>thought\nreasoning"))
+    events.extend(parser.feed("<channel|>visible"))
+    events.extend(parser.flush())
+    thinking = "".join(txt for kind, txt in events if kind == "thinking")
+    content = "".join(txt for kind, txt in events if kind == "content")
+    assert thinking == "reasoning"
+    assert content == "visible"
+
+
 def test_parse_all_tool_calls_fenced_tool_call_block():
     BT = '```'
     fenced = BT + "tool_call\n" + '{"name": "calc", "arguments": {"expression": "1+1"}}' + "\n" + BT

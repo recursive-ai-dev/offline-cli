@@ -341,19 +341,19 @@ Want me to sketch the actual implementation for any of these?
 
 ## `chat.py` — ChatSession
 
-1. **Restore RAG / tools / attachments in `load_session`** — this is the most impactful gap I see. `to_dict()` saves branches but *strips* `pending_attachments` from them, and neither save nor load persists `rag_index`, `rag_enabled`, `rag_top_k`, `rag_embed_model`, or `tools_enabled`/`tools_root`. So a saved session quietly loses its RAG setup and queued attachments. All fields already exist on the instance; this is pure serialization work in `to_dict` / `load_session` (with the same validation discipline you already use — validate before mutating `self`).
+1. **Restore RAG / tools / attachments in `load_session`** — this is the most impactful gap I see. `to_dict()` saves branches but *strips* `pending_attachments` from them, and neither save nor load persists `rag_index`, `rag_enabled`, `rag_top_k`, `rag_embed_model`, or `tools_enabled`/`tools_root`. So a saved session quietly loses its RAG setup and queued attachments. All fields already exist on the instance; this is pure serialization work in `to_dict` / `load_session` (with the same validation discipline you already use — validate before mutating `self`). **Done (2026-12-05):** RAG settings, pending attachments (including per-branch), and `tools_root` round-trip. For safety, an untrusted session file may disable tools but never enable them.
 
-2. **Add the missing runtime setters** — `_reload()` already accepts `batch_size`, `ubatch_size`, `mlock`, and `numa`, but there are no `set_*` methods and `/set` can't reach them. Four thin wrappers would let users tune batch/NUMA live without a model swap being forced through `set_kv_type`-style paths.
+2. **Add the missing runtime setters** — `_reload()` already accepts `batch_size`, `ubatch_size`, `mlock`, and `numa`, but there are no `set_*` methods and `/set` can't reach them. Four thin wrappers would let users tune batch/NUMA live without a model swap being forced through `set_kv_type`-style paths. **Done (2026-12-05):** `set_batch_size`, `set_ubatch_size`, `set_mlock`, and `set_numa` are wired into `/set`.
 
-3. **Prompt tokens in `last_stats`** — `_record_stats` only tracks completion tokens. You already tokenize prompts in `_count_messages_tokens`; adding `prompt_tokens` and even a pp/tg split (TTFT vs decode time is already measured) would make `/speed` and `ask --stats` much more useful for benchmarking-adjacent debugging.
+3. **Prompt tokens in `last_stats`** — `_record_stats` only tracks completion tokens. You already tokenize prompts in `_count_messages_tokens`; adding `prompt_tokens` and even a pp/tg split (TTFT vs decode time is already measured) would make `/speed` and `ask --stats` much more useful for benchmarking-adjacent debugging. **Done (2026-12-05):** `prompt_tokens` is recorded and shown by `/speed`, `ask --stats`, and the speed footer.
 
-4. **Session pinning** — add `pinned: bool` to `to_dict()`, surface it in `inspect_session_file()`, and sort pinned-first in `/load`. Trivial, and composes with the existing tag system.
+4. **Session pinning** — add `pinned: bool` to `to_dict()`, surface it in `inspect_session_file()`, and sort pinned-first in `/load`. Trivial, and composes with the existing tag system. **Done (2026-12-05):** `/pin` toggles the current session; pinned sessions are listed first.
 
-5. **Near-limit watermark notice** — `_prepare_context_for_chat` only speaks up on overflow. A config-driven threshold (e.g. `ctx_warn_pct = 85`) that sets `last_context_notice` when `used/budget` crosses it would give users earlier warning, printed by the existing `_print_turn_notices` with zero new plumbing.
+5. **Near-limit watermark notice** — `_prepare_context_for_chat` only speaks up on overflow. A config-driven threshold (e.g. `ctx_warn_pct = 85`) that sets `last_context_notice` when `used/budget` crosses it would give users earlier warning, printed by the existing `_print_turn_notices` with zero new plumbing. **Done (2026-12-05):** `ctx_warn_pct` is configurable and persisted.
 
-6. **Branch rename / delete** — `fork_branch`/`switch_branch`/`list_branches` exist but branches can never be renamed or pruned. `rename_branch`/`delete_branch` are small additive methods (delete just needs to refuse the active branch and reparent children).
+6. **Branch rename / delete** — `fork_branch`/`switch_branch`/`list_branches` exist but branches can never be renamed or pruned. `rename_branch`/`delete_branch` are small additive methods (delete just needs to refuse the active branch and reparent children). **Done (2026-12-05):** exposed as `/branch-rename` and `/branch-delete`.
 
-7. **`to_markdown(include_branches=True)`** — currently exports only the active branch; an optional all-branches export costs a loop over `self.branches`.
+7. **`to_markdown(include_branches=True)`** — currently exports only the active branch; an optional all-branches export costs a loop over `self.branches`. **Done (2026-12-05).**
 
 8. **Autosave cadence** — the crash-recovery checkpoint in `main.py` writes every turn; a `autosave_every_n_turns` config key would let long sessions persist to their named file periodically via the existing atomic `save_session`.
 
@@ -365,9 +365,11 @@ Want me to sketch the actual implementation for any of these?
    - `image_guidance`, `image_clip_skip`, `image_batch_count` — `guidance` is currently hardcoded to 3.5 in `main.py`, which is exactly the kind of thing config should own
    - `ctx_warn_pct` (to feed idea #5 above)
 
-2. **Warn on unknown config keys** — `_extract_defaults_dict` silently drops keys not in `DEFAULT_SETTINGS`, so a typo like `temperatures = 0.7` fails invisibly. Collecting unknown keys and surfacing them as warnings in `clichat config` (and maybe stderr on load) is a small change with real diagnostic value.
+   **Done (2026-12-05):** `rag_index`, `rag_top_k`, `rag_embed_model`, `tools`, `tools_root`, and `ctx_warn_pct` are accepted in `[rag]`, `[tools]`, or top-level config and flow into `chat`.
 
-3. **Round out `render_default_config_toml`** — add commented `[rag]` and `[tools]` blocks so `--init` produces a genuinely complete starter file; right now users have to discover those options from `--help`.
+2. **Warn on unknown config keys** — `_extract_defaults_dict` silently drops keys not in `DEFAULT_SETTINGS`, so a typo like `temperatures = 0.7` fails invisibly. Collecting unknown keys and surfacing them as warnings in `clichat config` (and maybe stderr on load) is a small change with real diagnostic value. **Done (2026-12-05):** `load_config()` returns `warnings`, printed on every config load.
+
+3. **Round out `render_default_config_toml`** — add commented `[rag]` and `[tools]` blocks so `--init` produces a genuinely complete starter file; right now users have to discover those options from `--help`. **Done (2026-12-05).**
 
 ## One cross-cutting note
 
@@ -469,7 +471,7 @@ The key architectural point: **don't put agent state in `ChatSession`**. Keep it
 ## 3. Core Subsystem Hardening & Performance
 - [ ] **Inference & Compatibility Layer (`_llama_compat.py`, `models.py`, `bench.py`):**
   - [ ] Audit fallback paths and version shims in `_llama_compat.py` (15 KB) against current `llama-cpp-python` / local GGUF runtime APIs.
-  - [ ] Standardize atomic state persistence via `_atomic.py` across config writes (`config.py`), chat history, and RAG index updates (`rag.py`).
+  - [x] Standardize atomic state persistence via `_atomic.py` across config writes (`config.py`), chat history, and RAG index updates (`rag.py`). (done: `config.py` and `rag.py` perform no file writes; session/agent writes already use `_atomic`; added `tests/test_atomic.py`)
 - [ ] **RAG & Local Retrieval (`rag.py`, 27 KB):**
   - [ ] Benchmark chunking, embedding/lexical indexing, and context injection latency on large local repositories.
   - [ ] Enforce strict file-size, binary-file, and path-traversal guards during directory ingestion.

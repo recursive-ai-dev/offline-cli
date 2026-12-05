@@ -24,7 +24,7 @@ from ._llama_compat import (
 from .chat_templates import ChatTemplateMixin
 from .context_window import ContextOverflowError, ContextWindowMixin
 from .rag import format_rag_prompt, query_index
-from .parsers import ToolLoopDetector
+from .parsers import CONTINUE_NUDGE, ToolLoopDetector, looks_unfinished
 from .session_store import (
     _BRANCH_NAME_RE,
     _is_valid_session_json,
@@ -178,6 +178,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         self.flash_attn = _resolve_flash_attn(self.kv_type, self._flash_attn_override)
         self.numa = _normalize_numa(numa)
         self.ctx_policy = _normalize_ctx_policy(ctx_policy)
+        self.ctx_warn_pct = 85
         self.markdown = bool(markdown)
 
         self.temperature = 0.7
@@ -220,6 +221,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         self.created_at: str = now
         self.updated_at: str = now
         self.tags: List[str] = []
+        self.pinned: bool = False
         self.pending_attachments: List[Dict[str, Any]] = []
         self.rag_index: Optional[str] = None
         self.rag_enabled: bool = False
@@ -560,8 +562,10 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         t_start: float,
         t_first: Optional[float],
         t_end: float,
+        *,
+        prompt_tokens: Optional[int] = None,
     ) -> None:
-        """Record timing and throughput stats for the completed response."""
+        """Record timing, prompt size, and throughput stats for the completed response."""
         token_count = self._count_text_tokens(assistant_content, add_bos=False)
         completion_tokens = token_count if token_count is not None else chunk_count
         total_time_s = max(t_end - t_start, 1e-9)
@@ -573,6 +577,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
             tokens_per_sec = completion_tokens / total_time_s
 
         self.last_stats = {
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "ttft_s": ttft_s,
             "total_time_s": total_time_s,
@@ -634,6 +639,12 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         t_start = time.perf_counter()
         t_first: Optional[float] = None
         stream: Any = None
+        prompt_tokens: Optional[int] = None
+        if self.llm is not None and messages:
+            try:
+                prompt_tokens = self._count_messages_tokens(messages)["used"]
+            except Exception:
+                prompt_tokens = None
 
         def _finalize() -> None:
             if assistant_content:
@@ -641,7 +652,14 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
                 if on_commit is not None:
                     on_commit(assistant_content)
                 if record_stats:
-                    self._record_stats(assistant_content, chunk_count, t_start, t_first, t_end)
+                    self._record_stats(
+                        assistant_content,
+                        chunk_count,
+                        t_start,
+                        t_first,
+                        t_end,
+                        prompt_tokens=prompt_tokens,
+                    )
             elif on_empty is not None:
                 on_empty()
 
@@ -1106,6 +1124,38 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         self._apply_runtime_threads()
         return self.threads_batch
 
+    def set_batch_size(self, value: int) -> int:
+        """Set prompt batch size (n_batch) and reload the model when it changes."""
+        if value <= 0:
+            raise ValueError("Batch size must be a positive integer")
+        target = int(value)
+        if target != self.batch_size:
+            self._reload(self.model_path, self.ctx_size, batch_size=target)
+        return self.batch_size
+
+    def set_ubatch_size(self, value: int) -> int:
+        """Set physical micro-batch size (n_ubatch) and reload the model when it changes."""
+        if value <= 0:
+            raise ValueError("Micro-batch size must be a positive integer")
+        target = int(value)
+        if target != self.ubatch_size:
+            self._reload(self.model_path, self.ctx_size, ubatch_size=target)
+        return self.ubatch_size
+
+    def set_mlock(self, value: bool) -> bool:
+        """Set model-weight RAM locking and reload the model when it changes."""
+        target = bool(value)
+        if target != self.mlock:
+            self._reload(self.model_path, self.ctx_size, mlock=target)
+        return self.mlock
+
+    def set_numa(self, value: str) -> str:
+        """Set the NUMA policy and reload the model when it changes."""
+        target = _normalize_numa(value)
+        if target != self.numa:
+            self._reload(self.model_path, self.ctx_size, numa=target)
+        return self.numa
+
     def load_session(self, path: Path) -> dict:
         """
         Transactionally load session state from a JSON file (with .bak crash recovery).
@@ -1114,6 +1164,36 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         the model or mutating session state so invalid files leave the active session intact.
         """
         data, recovered_from_backup = self._read_session_payload(path)
+
+        def _validated_attachments(raw: Any) -> List[Dict[str, Any]]:
+            """Validate serialized pending attachments, dropping malformed entries."""
+            if not isinstance(raw, list):
+                return []
+            cleaned: List[Dict[str, Any]] = []
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                label = item.get("label")
+                content = item.get("content")
+                if not isinstance(label, str) or not isinstance(content, str):
+                    continue
+                record = copy.deepcopy(item)
+                record["label"] = label
+                record["content"] = content
+                line_count = item.get("lines")
+                char_count = item.get("chars")
+                record["lines"] = (
+                    int(line_count)
+                    if _is_strict_int(line_count) and line_count >= 0
+                    else content.count("\n") + 1
+                )
+                record["chars"] = (
+                    int(char_count)
+                    if _is_strict_int(char_count) and char_count >= 0
+                    else len(content)
+                )
+                cleaned.append(record)
+            return cleaned
 
         validated_messages: List[dict] = []
         for item in data["messages"]:
@@ -1163,7 +1243,9 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
                     parent=str(b_parent) if isinstance(b_parent, str) and b_parent else None,
                     created_at=str(b_val.get("created_at") or parsed_created_at),
                     updated_at=str(b_val.get("updated_at") or parsed_updated_at),
-                    pending_attachments=[],
+                    pending_attachments=_validated_attachments(
+                        b_val.get("pending_attachments")
+                    ),
                 )
 
         # Validate target model / context / runtime config before touching self.
@@ -1222,6 +1304,53 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         if target_kv_type != "f16" and target_fa_override is False:
             target_fa_override = None
         target_flash_attn = _resolve_flash_attn(target_kv_type, target_fa_override)
+
+        # RAG/tools/attachment state is session-level and independent of model reload.
+        target_ctx_warn_pct = (
+            data["ctx_warn_pct"]
+            if _is_strict_int(data.get("ctx_warn_pct"))
+            and 1 <= data["ctx_warn_pct"] <= 100
+            else self.ctx_warn_pct
+        )
+        target_pinned = (
+            data["pinned"] if isinstance(data.get("pinned"), bool) else self.pinned
+        )
+
+        target_rag_index = self.rag_index
+        if "rag_index" in data:
+            raw_rag_index = data["rag_index"]
+            target_rag_index = (
+                raw_rag_index.strip()
+                if isinstance(raw_rag_index, str) and raw_rag_index.strip()
+                else None
+            )
+        target_rag_enabled = (
+            data["rag_enabled"]
+            if isinstance(data.get("rag_enabled"), bool)
+            else self.rag_enabled
+        )
+        target_rag_top_k = (
+            data["rag_top_k"]
+            if _is_strict_int(data.get("rag_top_k")) and data["rag_top_k"] > 0
+            else self.rag_top_k
+        )
+        target_rag_embed_model = self.rag_embed_model
+        if "rag_embed_model" in data:
+            raw_embed = data["rag_embed_model"]
+            target_rag_embed_model = (
+                raw_embed.strip()
+                if isinstance(raw_embed, str) and raw_embed.strip()
+                else None
+            )
+        # Never let an untrusted session file enable tools; it may only disable them.
+        target_tools_enabled = self.tools_enabled and (
+            data["tools_enabled"]
+            if isinstance(data.get("tools_enabled"), bool)
+            else True
+        )
+        target_tools_root = self.tools_root
+        if isinstance(data.get("tools_root"), str) and data["tools_root"].strip():
+            target_tools_root = Path(data["tools_root"]).expanduser()
 
         old_threads = self.threads
         old_threads_batch = self.threads_batch
@@ -1301,7 +1430,6 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         self.last_rag_sources = []
         self._turn_rag_prompt = None
         self._turn_rag_query = None
-        self.pending_attachments.clear()
 
         stats = data.get("stats")
         if isinstance(stats, dict):
@@ -1389,6 +1517,20 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         self.char_prompt = top_char
         self.current_branch = target_branch
         self.branches = loaded_branches
+        self.ctx_warn_pct = target_ctx_warn_pct
+        self.pinned = target_pinned
+        self.rag_index = target_rag_index
+        self.rag_enabled = target_rag_enabled
+        self.rag_top_k = target_rag_top_k
+        self.rag_embed_model = target_rag_embed_model
+        self.tools_enabled = target_tools_enabled
+        self.tools_root = target_tools_root
+        restored_attachments = _validated_attachments(data.get("pending_attachments"))
+        if not restored_attachments:
+            restored_attachments = copy.deepcopy(
+                list(self.branches.get(target_branch, {}).get("pending_attachments") or [])
+            )
+        self.pending_attachments = restored_attachments
         self._sync_active_branch()
         self._reset_native_kv_cache()
 
@@ -1459,7 +1601,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         stop: Optional[List[str]] = None,
         response_format: Optional[dict] = None,
         grammar: Any = None,
-        max_rounds: int = 25,
+        max_rounds: int = 50,
     ) -> str:
         """Run a multi-turn local tool-calling loop with explicit per-call user approval."""
         assert self.llm is not None
@@ -1477,13 +1619,19 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
         t_start = time.perf_counter()
         final_text = ""
         budget = self._prompt_budget(max_tokens)
+        last_prompt_tokens: Optional[int] = None
 
         # Tool loop detector (H4a)
         loop_detector = ToolLoopDetector()
 
+        nudges = 0
         for _ in range(max_rounds):
             self._trim_tool_loop_context(convo, budget)
             outbound = self._prepare_outbound_messages(convo, record_notice=True)
+            try:
+                last_prompt_tokens = self._count_messages_tokens(convo)["used"]
+            except Exception:
+                last_prompt_tokens = None
             kwargs: Dict[str, Any] = {
                 "messages": outbound,
                 "temperature": self.temperature,
@@ -1509,6 +1657,13 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
             text, calls = collect_response_with_tool_calls(raw_resp)
 
             if not calls:
+                if (len(convo) > len(working_messages) and nudges < 3
+                        and (not text.strip() or looks_unfinished(text))):
+                    nudges += 1
+                    if text.strip():
+                        convo.append({"role": "assistant", "content": text})
+                    convo.append({"role": "user", "content": CONTINUE_NUDGE})
+                    continue
                 final_text = text
                 break
 
@@ -1604,6 +1759,10 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
                 "content": "Provide your final answer now using only the tool results gathered above.",
             })
             outbound = self._prepare_outbound_messages(convo, record_notice=True)
+            try:
+                last_prompt_tokens = self._count_messages_tokens(convo)["used"]
+            except Exception:
+                last_prompt_tokens = None
             final_kwargs: Dict[str, Any] = {
                 "messages": outbound,
                 "temperature": self.temperature,
@@ -1626,7 +1785,14 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin):
 
         if final_text:
             t_end = time.perf_counter()
-            self._record_stats(final_text, max(1, len(final_text) // 4), t_start, t_end, t_end)
+            self._record_stats(
+                final_text,
+                max(1, len(final_text) // 4),
+                t_start,
+                t_end,
+                t_end,
+                prompt_tokens=last_prompt_tokens,
+            )
         return final_text
 
     def chat_with_tools(

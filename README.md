@@ -74,7 +74,7 @@ clichat tui 2 --ctx 8192            # Launch TUI with a specific model & context
 clichat code --auto-approve         # Alias with auto-accepted file tools (run_command still prompts)
 ```
 
-TUI shortcuts: `Ctrl+M` switch model, `Ctrl+B` sidebar, `Ctrl+A` auto-accept file tools, `Ctrl+T` thinking blocks, `Ctrl+C` stop/exit, `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline. TUI commands: `/help`, `/model`, `/auto`, `/think`, `/sidebar`, `/compact`, `/clear`, `/undo`, `/diff`, `/exit`.
+TUI shortcuts: `Ctrl+M` switch model, `Ctrl+B` sidebar, `Ctrl+A` auto-accept file tools, `Ctrl+T` thinking blocks, `Ctrl+C` stop/exit, `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline. Typing `/` in the composer opens slash-command suggestions (↑/↓ + Tab/Enter to complete, Esc to dismiss). The TUI autosaves the session after every turn to `~/.local/share/clichat/tui/<workspace>.json` (override with `CLICHAT_TUI_SESSION_DIR`); `/resume` reopens those snapshots in a picker (file-change undo history is not restored across sessions). TUI commands: `/help`, `/model`, `/auto`, `/think`, `/sidebar`, `/compact`, `/clear`, `/undo`, `/diff`, `/resume`, `/exit`.
 
 ### 4. Start classic inline REPL (`chat`)
 

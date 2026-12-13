@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
+import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -24,10 +28,12 @@ from textual.widgets import (
     ListItem,
     ListView,
     Markdown,
+    OptionList,
     ProgressBar,
     Static,
     TextArea,
 )
+from textual.widgets.option_list import Option
 
 from .agent_runner import run_agent_turn
 from .agent_tools import (
@@ -41,6 +47,7 @@ from .chat import ChatSession
 from .info import extract_model_info, probe_gguf_kind
 from .models import ModelManager
 from .prompts import inject_attachments_into_message
+from .session_store import inspect_session_file
 
 SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/help", "Show commands and keyboard shortcuts"),
@@ -52,8 +59,57 @@ SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/clear", "Clear conversation history"),
     ("/undo", "Revert last agent file edit/write"),
     ("/diff", "Show files modified in this session"),
+    ("/resume", "Resume an autosaved TUI session (autosaves every turn)"),
     ("/exit", "Exit clichat"),
 ]
+
+
+def default_tui_session_dir() -> Path:
+    """Directory holding per-workspace TUI autosave files."""
+    env = os.environ.get("CLICHAT_TUI_SESSION_DIR", "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".local" / "share" / "clichat" / "tui"
+
+
+def tui_workspace_slug(workspace_root: Path) -> str:
+    """Stable, collision-resistant autosave file stem for a workspace path."""
+    resolved = str(workspace_root.expanduser().resolve())
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(resolved).name or "workspace").strip("-")
+    digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:8]
+    return f"{base or 'workspace'}-{digest}"
+
+# Commands that take an argument: accepting a suggestion appends a space so
+# the user can type the argument straight away (e.g. "/model <name>").
+SLASH_COMMANDS_WITH_ARGS = {"/model"}
+
+
+def slash_suggestions(text: str) -> List[Tuple[str, str]]:
+    """Return ``(command, description)`` suggestions for partial slash input.
+
+    Only the command token itself is completed: suggestions are offered while
+    the composer holds a single ``/...`` token (no whitespace, no newline),
+    which is the state the user is in before they have picked a command.
+    Matching is case-insensitive prefix first, then substring fallback
+    (``/odel`` -> ``/model``), preserving :data:`SLASH_COMMANDS` order.
+    """
+    if "\n" in text or "\r" in text:
+        return []
+    if text != text.rstrip():
+        # Trailing whitespace: the command token is complete (the user is
+        # onto arguments now), even though strip() would hide that.
+        return []
+    stripped = text.strip()
+    if not stripped.startswith("/") or stripped.startswith("//"):
+        return []
+    if any(ch.isspace() for ch in stripped):
+        return []
+    token = stripped.lower()
+    prefix = [(cmd, desc) for cmd, desc in SLASH_COMMANDS if cmd.startswith(token)]
+    if prefix:
+        return prefix
+    needle = token[1:]
+    return [(cmd, desc) for cmd, desc in SLASH_COMMANDS if needle and needle in cmd[1:]]
 
 
 class PromptSubmitRequested(Message):
@@ -73,6 +129,18 @@ class PromptTextArea(TextArea):
         self.prompt_history_idx: int = -1
 
     async def _on_key(self, event: events.Key) -> None:
+        # Slash-command suggestions (when visible) get first refusal of
+        # Tab/Enter/Up/Down/Escape; everything else falls through to the
+        # history / submit handling below.
+        try:
+            app: Any = self.app
+        except Exception:
+            app = None
+        handler = getattr(app, "_handle_slash_suggestion_key", None) if app is not None else None
+        if callable(handler) and handler(event.key):
+            event.prevent_default()
+            event.stop()
+            return
         if event.key in ("ctrl+j", "shift+enter", "alt+enter"):
             event.prevent_default()
             event.stop()
@@ -185,6 +253,84 @@ class ModelSelectModal(ModalScreen[Optional[Path]]):
         idx = lv.index
         if idx is not None and 0 <= idx < len(self.models):
             self.dismiss(self.models[idx])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ResumeSelectModal(ModalScreen[Optional[Path]]):
+    """Modal picker for autosaved TUI sessions (newest first)."""
+
+    BINDINGS: ClassVar[List[Binding]] = [
+        Binding("escape", "cancel", "Cancel"),
+    ]
+
+    DEFAULT_CSS = """
+    ResumeSelectModal {
+        align: center middle;
+        background: rgba(10, 12, 16, 0.78);
+    }
+    #resume-modal-box {
+        width: 78%;
+        max-width: 96;
+        height: auto;
+        max-height: 80%;
+        background: #161b22;
+        border: round #3b82f6;
+        padding: 1 2;
+    }
+    #resume-modal-title {
+        text-style: bold;
+        color: #e6edf3;
+        margin-bottom: 1;
+    }
+    #resume-modal-list {
+        height: auto;
+        max-height: 20;
+        background: #0d1117;
+        border: solid #30363d;
+        margin-bottom: 1;
+    }
+    #resume-modal-hint {
+        color: #8b949e;
+    }
+    """
+
+    def __init__(
+        self,
+        records: List[Dict[str, Any]],
+        current_path: Optional[Path] = None,
+    ) -> None:
+        super().__init__()
+        self.records = records
+        self.current_path = current_path
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="resume-modal-box"):
+            yield Label("Resume Autosaved TUI Session", id="resume-modal-title")
+            items: List[ListItem] = []
+            for rec in self.records:
+                path = rec["path"]
+                active = ""
+                if self.current_path is not None:
+                    try:
+                        active = " (this workspace)" if path.resolve() == self.current_path.resolve() else ""
+                    except OSError:
+                        active = ""
+                ts = str(rec.get("updated_at") or "")[:16].replace("T", " ")
+                meta = f"{rec.get('model_name') or 'unknown'} · {rec.get('message_count', 0)} msgs"
+                if ts:
+                    meta += f" · {ts}"
+                label = f"{rec.get('stem', path.stem)}{active}  ({meta})\n{rec.get('preview') or ''}"
+                items.append(ListItem(Label(Text(label))))
+            yield ListView(*items, id="resume-modal-list")
+            yield Label("Enter: resume session   Esc: cancel", id="resume-modal-hint")
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        lv = self.query_one("#resume-modal-list", ListView)
+        idx = lv.index
+        if idx is not None and 0 <= idx < len(self.records):
+            self.dismiss(Path(self.records[idx]["path"]))
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -463,6 +609,18 @@ class ClichatTUI(App[None]):
         height: auto;
         padding: 0 2 1 2;
     }
+    #slash-suggestions {
+        display: none;
+        height: auto;
+        max-height: 10;
+        background: #161b22;
+        border: round #3b82f6;
+        margin: 0 0 1 0;
+        padding: 0 1;
+    }
+    #slash-suggestions:focus {
+        border: round #60a5fa;
+    }
     #composer {
         height: 4;
         min-height: 3;
@@ -510,6 +668,7 @@ class ClichatTUI(App[None]):
         initial_model: Optional[Path] = None,
         auto_approve: bool = False,
         show_thinking: bool = True,
+        tui_session_dir: Optional[Path] = None,
     ) -> None:
         super().__init__()
         self.manager = manager
@@ -518,6 +677,11 @@ class ClichatTUI(App[None]):
         self.initial_model = initial_model
         self.auto_approve = auto_approve
         self.show_thinking = show_thinking
+        self.tui_session_dir = (
+            tui_session_dir.expanduser()
+            if tui_session_dir is not None
+            else default_tui_session_dir()
+        )
 
         self.session: Optional[ChatSession] = None
         self.active_model_path: Optional[Path] = None
@@ -538,6 +702,11 @@ class ClichatTUI(App[None]):
         self._loading_model = False
         self._unmounting = False
 
+        # Slash-command suggestion dropdown state (composer-local, UI thread only)
+        self._slash_matches: List[Tuple[str, str]] = []
+        self._slash_selected: int = 0
+        self._slash_dismissed_text: Optional[str] = None
+
     def compose(self) -> ComposeResult:
         yield Static("clichat · offline coding agent", id="header-bar")
         with Horizontal(id="workspace-row"):
@@ -552,6 +721,7 @@ class ClichatTUI(App[None]):
                         yield Button("Auto-accept session (a)", id="btn-auto", variant="warning")
                         yield Button("Deny (n)", id="btn-deny", variant="error")
                 with Vertical(id="composer-wrap"):
+                    yield OptionList(id="slash-suggestions")
                     yield PromptTextArea(id="composer")
             with VerticalScroll(id="sidebar"):
                 yield Static("MODEL", classes="side-title")
@@ -832,6 +1002,137 @@ class ClichatTUI(App[None]):
             self._last_ctrl_c = now
             self._post_system_note("Press Ctrl+C again to exit (or type /exit).")
 
+    # -- Slash-command suggestions ---------------------------------------
+    # Typing a lone "/..." token in the composer opens an OptionList above
+    # it with matching commands. Up/Down move the highlight, Tab (or Enter
+    # when the highlighted command differs from the typed token) accepts,
+    # Escape dismisses until the text changes, and Enter on an exact match
+    # submits as before. Focus stays in the composer throughout.
+
+    def _slash_option_list(self) -> Optional[OptionList]:
+        try:
+            return self.query_one("#slash-suggestions", OptionList)
+        except Exception:
+            return None
+
+    def _slash_dropdown_visible(self) -> bool:
+        opt = self._slash_option_list()
+        return bool(opt is not None and opt.display and self._slash_matches)
+
+    def _hide_slash_suggestions(self) -> None:
+        self._slash_matches = []
+        self._slash_selected = 0
+        opt = self._slash_option_list()
+        if opt is not None:
+            opt.display = False
+
+    def _sync_slash_highlight(self) -> None:
+        opt = self._slash_option_list()
+        if opt is None or not self._slash_matches:
+            return
+        self._slash_selected = max(0, min(self._slash_selected, len(self._slash_matches) - 1))
+        opt.highlighted = self._slash_selected
+        opt.scroll_to_highlight()
+
+    def _update_slash_suggestions(self, text: str) -> None:
+        opt = self._slash_option_list()
+        if opt is None:
+            return
+        if text == self._slash_dismissed_text:
+            self._hide_slash_suggestions()
+            return
+        matches = slash_suggestions(text)
+        if not matches:
+            self._hide_slash_suggestions()
+            return
+        self._slash_matches = matches
+        self._slash_selected = 0
+        opt.clear_options()
+        opt.add_options(
+            [Option(Text(f"{cmd}  {desc}"), id=cmd) for cmd, desc in matches]
+        )
+        opt.display = True
+        self._sync_slash_highlight()
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "composer":
+            return
+        self._update_slash_suggestions(event.text_area.text)
+
+    def _accept_slash_suggestion(self, index: Optional[int] = None) -> bool:
+        if not self._slash_matches:
+            return False
+        idx = self._slash_selected if index is None else index
+        if not 0 <= idx < len(self._slash_matches):
+            return False
+        cmd = self._slash_matches[idx][0]
+        try:
+            composer = self.query_one("#composer", PromptTextArea)
+        except Exception:
+            return False
+        completed = cmd + (" " if cmd in SLASH_COMMANDS_WITH_ARGS else "")
+        composer.load_text(completed)
+        composer.move_cursor((0, len(completed)))
+        composer.focus()
+        return True
+
+    def _handle_slash_suggestion_key(self, key: str) -> bool:
+        """Consume a key for the suggestion dropdown; True means handled.
+
+        Called by :class:`PromptTextArea` before its own Enter/history
+        handling. Enter returns False when the highlighted command is
+        already typed exactly, so the composer submits normally.
+        """
+        if not self._slash_dropdown_visible():
+            return False
+        if key == "escape":
+            try:
+                text = self.query_one("#composer", PromptTextArea).text
+            except Exception:
+                text = ""
+            self._slash_dismissed_text = text
+            self._hide_slash_suggestions()
+            return True
+        if key in ("up", "down"):
+            delta = 1 if key == "down" else -1
+            self._slash_selected = (self._slash_selected + delta) % len(self._slash_matches)
+            self._sync_slash_highlight()
+            return True
+        if key == "tab":
+            return self._accept_slash_suggestion()
+        if key == "enter":
+            try:
+                typed = self.query_one("#composer", PromptTextArea).text.strip().lower()
+            except Exception:
+                return False
+            if self._slash_matches[self._slash_selected][0] == typed:
+                return False
+            return self._accept_slash_suggestion()
+        return False
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id != "slash-suggestions":
+            return
+        cmd = event.option.id
+        for idx, (name, _desc) in enumerate(self._slash_matches):
+            if name == cmd:
+                self._accept_slash_suggestion(idx)
+                return
+        if cmd:
+            self._slash_matches = [(cmd, "")]
+            self._slash_selected = 0
+            self._accept_slash_suggestion()
+
+    def on_option_list_option_highlighted(
+        self, event: OptionList.OptionHighlighted
+    ) -> None:
+        if event.option_list.id != "slash-suggestions":
+            return
+        for idx, (name, _desc) in enumerate(self._slash_matches):
+            if name == event.option.id:
+                self._slash_selected = idx
+                break
+
     def on_prompt_submit_requested(self, event: PromptSubmitRequested) -> None:
         raw = event.text.strip()
         if not raw:
@@ -896,9 +1197,10 @@ class ClichatTUI(App[None]):
                 + [
                     "",
                     "Shortcuts:",
-                    "  Enter              Send message",
+                    "  /                  Slash-command suggestions (↑/↓ + Tab/Enter to complete, Esc to dismiss)",
+                    "  Enter              Send message (turns autosave; /resume restores them)",
                     "  Shift/Alt+Enter    Insert newline (or Ctrl+J)",
-                    "  Up / Down          Browse prompt history",
+                    "  Up / Down          Browse prompt history (when no suggestions are showing)",
                     "  Ctrl+M             Switch model",
                     "  Ctrl+B             Toggle info sidebar",
                     "  Ctrl+A             Toggle auto-accept for file tools",
@@ -937,11 +1239,10 @@ class ClichatTUI(App[None]):
                 return
             if self.session:
                 self.session.clear_history()
-            for child in list(self.query_one("#transcript", VerticalScroll).children):
-                if child.id != "welcome-box":
-                    child.remove()
+            self._clear_transcript()
             self._refresh_header_and_sidebar()
             self._post_system_note("Conversation cleared.")
+            self._autosave_tui_session()
             return
         if cmd == "/compact":
             if self._busy or self._loading_model:
@@ -976,7 +1277,306 @@ class ClichatTUI(App[None]):
                 diffs = "\n\n".join(rec.diff_text or rec.rel_path for rec in self.undo_stack[-5:])
             self._post_system_note(diffs)
             return
-        self._post_system_note(f"Unknown command: {cmd} (type /help)")
+        if cmd == "/resume":
+            if self._busy or self._loading_model:
+                self._post_system_note("Wait for current operation to finish.")
+                return
+            if arg:
+                self._resume_tui_session_arg(arg)
+            else:
+                self.action_resume_session()
+            return
+        close = difflib.get_close_matches(
+            cmd, [name for name, _ in SLASH_COMMANDS] + ["/quit", "/q"], n=1, cutoff=0.6
+        )
+        hint = f" Did you mean {close[0]}?" if close else ""
+        self._post_system_note(f"Unknown command: {cmd}.{hint} (type /help)")
+
+    # -- TUI autosave / resume -------------------------------------------
+    # After every completed turn (and compaction/undoable state change) the
+    # session is atomically saved to <tui_session_dir>/<workspace-slug>.json
+    # via ChatSession.save_session, so exiting or crashing never loses the
+    # conversation. /clear prunes the snapshot. /resume loads a snapshot in
+    # a worker thread because ChatSession.load_session may reload the model
+    # (saved model/ctx/runtime) before mutating anything.
+
+    def _tui_autosave_path(self) -> Path:
+        return self.tui_session_dir / f"{tui_workspace_slug(self.workspace_root)}.json"
+
+    def _session_has_recoverable_state(self) -> bool:
+        session = self.session
+        if session is None:
+            return False
+        try:
+            branches = getattr(session, "branches", {}) or {}
+            if len(branches) > 1:
+                return True
+            messages = getattr(session, "messages", []) or []
+            return any(
+                isinstance(m, dict) and m.get("role") != "system" for m in messages
+            )
+        except Exception:
+            return False
+
+    def _autosave_tui_session(self) -> bool:
+        """Persist the current session snapshot; prune it when history is empty."""
+        if self.session is None or self._unmounting:
+            return False
+        path = self._tui_autosave_path()
+        if not self._session_has_recoverable_state():
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        if not self._session_lock.acquire(blocking=False):
+            return False  # a worker owns the session; its finish handler re-saves
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.session.save_session(path, backup=False)
+        except Exception as exc:
+            try:
+                self._post_system_note(f"Autosave failed: {exc}")
+            except Exception:
+                pass
+            return False
+        finally:
+            self._session_lock.release()
+        return True
+
+    def _list_tui_sessions(self) -> List[Dict[str, Any]]:
+        """Inspect autosaved TUI sessions, newest first (pinned first)."""
+        if not self.tui_session_dir.is_dir():
+            return []
+        records: List[Dict[str, Any]] = []
+        for f in self.tui_session_dir.glob("*.json"):
+            rec = inspect_session_file(f)
+            if rec is not None:
+                records.append(rec)
+            else:
+                records.append(
+                    {
+                        "stem": f.stem,
+                        "path": f,
+                        "model_name": "unknown",
+                        "created_at": "",
+                        "updated_at": "",
+                        "tags": [],
+                        "pinned": False,
+                        "current_branch": "main",
+                        "branch_names": ["main"],
+                        "message_count": 0,
+                        "preview": "(unreadable session)",
+                    }
+                )
+        records.sort(
+            key=lambda r: (bool(r.get("pinned")), str(r.get("updated_at") or ""), str(r.get("stem", "")).lower()),
+            reverse=True,
+        )
+        return records
+
+    def _resolve_resume_path(self, arg: str) -> Optional[Path]:
+        """Resolve a /resume argument (stem, filename, or explicit path)."""
+        cleaned = arg.strip()
+        if not cleaned:
+            return None
+        is_path_like = (
+            "/" in cleaned
+            or "\\" in cleaned
+            or cleaned.startswith(("~", "./", "../"))
+            or cleaned.lower().endswith(".json")
+        )
+        if is_path_like:
+            candidate = Path(cleaned).expanduser()
+            if candidate.exists():
+                return candidate
+            if not candidate.suffix:
+                with_json = candidate.with_suffix(".json")
+                if with_json.exists():
+                    return with_json
+            if "/" not in cleaned and "\\" not in cleaned:
+                stem = cleaned[:-5] if cleaned.lower().endswith(".json") else cleaned
+                named = self.tui_session_dir / f"{stem}.json"
+                if named.exists():
+                    return named
+            return candidate if candidate.exists() else None
+        base_dir = self.tui_session_dir.resolve()
+        resolved = (self.tui_session_dir / f"{cleaned}.json").resolve()
+        if not resolved.is_relative_to(base_dir):
+            return None
+        named = self.tui_session_dir / f"{cleaned}.json"
+        return named if named.exists() else None
+
+    def _clear_transcript(self) -> None:
+        for child in list(self.query_one("#transcript", VerticalScroll).children):
+            if child.id != "welcome-box":
+                child.remove()
+
+    def action_resume_session(self) -> None:
+        if self._busy or self._loading_model:
+            self._post_system_note("Wait for current operation to finish.")
+            return
+        if self.session is None:
+            self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model, then /resume.")
+            return
+        records = self._list_tui_sessions()
+        if not records:
+            self._post_system_note(
+                "No autosaved TUI sessions yet — they are written after each completed turn."
+            )
+            return
+        modal = ResumeSelectModal(records, current_path=self._tui_autosave_path())
+        self.push_screen(modal, callback=self._on_resume_modal_chosen)
+
+    def _on_resume_modal_chosen(self, chosen: Optional[Path]) -> None:
+        if chosen is not None:
+            self._resume_tui_session(chosen)
+
+    def _resume_tui_session_arg(self, arg: str) -> None:
+        if self.session is None:
+            self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model, then /resume.")
+            return
+        path = self._resolve_resume_path(arg)
+        if path is None:
+            self._post_system_note(
+                f"No autosaved TUI session named '{arg}'. Type /resume to pick one."
+            )
+            return
+        self._resume_tui_session(path)
+
+    def _resume_tui_session(self, path: Path) -> None:
+        if self._busy or self._loading_model:
+            self._post_system_note("Wait for current operation to finish.")
+            return
+        if self.session is None:
+            self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model, then /resume.")
+            return
+        if inspect_session_file(path) is None:
+            self._post_system_note(f"Saved session is unreadable or corrupted: {path}")
+            return
+        with self._state_lock:
+            self._busy = True
+            self._cancel_event = threading.Event()
+        self._post_system_note(f"Resuming saved session {path.stem}...")
+        self._resume_worker(path)
+
+    @work(thread=True)
+    def _resume_worker(self, path: Path) -> None:
+        info: Dict[str, Any] = {}
+        error: Optional[str] = None
+        model_path: Optional[Path] = None
+        extracted: Optional[Dict[str, Any]] = None
+        with self._session_lock:
+            if self._unmounting or self.session is None:
+                self._close_session_if_unmounting()
+                return
+            try:
+                info = self.session.load_session(path) or {}
+                # load_session restores the saved system prompt; the TUI needs
+                # its own workspace agent prompt on top of the resumed history.
+                self.session.set_system_prompt(build_agent_system_prompt(self.workspace_root))
+                try:
+                    model_path = Path(self.session.model_path)
+                except Exception:
+                    model_path = self.active_model_path
+                try:
+                    extracted = extract_model_info(
+                        getattr(self.session, "llm", None),
+                        model_path,
+                        target_ctx=getattr(self.session, "ctx_size", 4096),
+                        kv_type=getattr(self.session, "kv_type", "f16"),
+                    )
+                except Exception:
+                    extracted = None
+            except Exception as exc:
+                error = str(exc)
+            finally:
+                self._close_session_if_unmounting()
+        if self._unmounting:
+            with self._state_lock:
+                self._busy = False
+                self._cancel_event = None
+            return
+        self._safe_call_from_thread(
+            self._on_resume_finished, path, info, model_path, extracted, error
+        )
+
+    def _on_resume_finished(
+        self,
+        path: Path,
+        info: Dict[str, Any],
+        model_path: Optional[Path],
+        extracted: Optional[Dict[str, Any]],
+        error: Optional[str],
+    ) -> None:
+        with self._state_lock:
+            self._busy = False
+            self._cancel_event = None
+        if error:
+            self._post_system_note(f"Failed to resume session: {error}")
+            self.query_one("#composer", PromptTextArea).focus()
+            return
+        if model_path is not None:
+            self.active_model_path = model_path
+        if extracted is not None:
+            self.active_model_info = extracted
+        with self._state_lock:
+            self.undo_stack.clear()
+        self._clear_transcript()
+        messages = list(getattr(self.session, "messages", []) or []) if self.session else []
+        self._render_resumed_messages(messages)
+        self._refresh_header_and_sidebar()
+        notes = [f"Resumed saved session {path.stem} ({len(messages)} messages)."]
+        if info.get("recovered_from_backup"):
+            notes.append("Primary file was corrupted; recovered from backup.")
+        missing = info.get("model_missing")
+        if missing:
+            notes.append(
+                f"Saved model not found ({Path(str(missing)).name}); "
+                f"kept {self.active_model_path.name if self.active_model_path else 'current model'}."
+            )
+        notes.append("Undo history is not restored across sessions.")
+        self._post_system_note(" ".join(notes))
+        self._autosave_tui_session()
+        self.query_one("#composer", PromptTextArea).focus()
+
+    def _render_resumed_messages(self, messages: List[Dict[str, Any]]) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        model_label = self.active_model_path.name if self.active_model_path else "model"
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            content = str(msg.get("content") or "")
+            if role == "system":
+                continue
+            if role == "user":
+                if content.strip():
+                    transcript.mount(UserMessageCard(content))
+            elif role == "assistant":
+                tool_calls = msg.get("tool_calls") or []
+                if content.strip():
+                    card = AssistantTurnCard(model_label, show_thinking=self.show_thinking)
+                    transcript.mount(card)
+                    try:
+                        card.append_content(content)
+                        card.finalize(cancelled=False, stats=None)
+                    except Exception:
+                        self._post_system_note(content.strip()[:2000])
+                elif tool_calls:
+                    names = ", ".join(
+                        str((tc.get("function") or {}).get("name") or "tool")
+                        for tc in tool_calls
+                        if isinstance(tc, dict)
+                    )
+                    self._post_system_note(f"Assistant requested tool call(s): {names or 'tool'}")
+            elif role == "tool":
+                name = str(msg.get("name") or "tool")
+                preview = " ".join(content.split())[:500]
+                self._post_system_note(f"Tool result ({name}): {preview}")
+            elif content.strip():
+                self._post_system_note(content.strip()[:1000])
+        transcript.scroll_end(animate=False)
 
     @work(thread=True)
     def _run_compact_worker(self) -> None:
@@ -1010,6 +1610,7 @@ class ClichatTUI(App[None]):
             self._cancel_event = None
         self._post_system_note(msg)
         self._refresh_header_and_sidebar()
+        self._autosave_tui_session()
 
     @work(thread=True)
     def _run_turn_worker(
@@ -1171,4 +1772,5 @@ class ClichatTUI(App[None]):
         self._refresh_header_and_sidebar()
         if near_bottom:
             self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        self._autosave_tui_session()
         self.query_one("#composer", PromptTextArea).focus()

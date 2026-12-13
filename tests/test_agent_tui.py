@@ -628,3 +628,314 @@ def test_tui_unmount_defers_close_when_session_locked(tmp_path: Path):
     fake_session.close.assert_called_once()
     assert app.session is None
 
+
+def test_slash_suggestions_matching_rules() -> None:
+    from clichat.tui import SLASH_COMMANDS, slash_suggestions
+
+    assert [c for c, _ in slash_suggestions("/")] == [c for c, _ in SLASH_COMMANDS]
+    assert [c for c, _ in slash_suggestions("/mo")] == ["/model"]
+    assert [c for c, _ in slash_suggestions("/MO")] == ["/model"]
+    assert [c for c, _ in slash_suggestions("/c")] == ["/compact", "/clear"]
+    assert [c for c, _ in slash_suggestions("/odel")] == ["/model"]
+    # Command token already complete / not a slash prompt: no suggestions.
+    assert slash_suggestions("/model foo") == []
+    assert slash_suggestions("/model ") == []
+    assert slash_suggestions("//literal") == []
+    assert slash_suggestions("hello") == []
+    assert slash_suggestions("") == []
+    assert slash_suggestions("/mo\nsecond line") == []
+    assert slash_suggestions("/zzz") == []
+    # Descriptions ride along for the dropdown rendering.
+    assert slash_suggestions("/mo")[0][1]
+
+
+def test_tui_slash_suggestions_dropdown_flow(tmp_path: Path) -> None:
+    from clichat.tui import ClichatTUI, PromptTextArea
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fake_gguf = model_dir / "fake-model.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 32)
+
+    fake_session = MagicMock()
+    fake_session.ctx_size = 4096
+    fake_session.kv_type = "f16"
+    fake_session.last_stats = {"tokens_per_sec": 24.5}
+    fake_session.count_tokens.return_value = {"used": 100, "ctx_size": 4096}
+    fake_session.messages = []
+
+    app = ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+        initial_model=fake_gguf,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            composer = app.query_one("#composer", PromptTextArea)
+            composer.focus()
+            await pilot.pause()
+
+            # Typing a partial command opens the dropdown, filtered.
+            composer.insert("/c")
+            await pilot.pause()
+            assert app._slash_dropdown_visible() is True
+            assert [c for c, _ in app._slash_matches] == ["/compact", "/clear"]
+
+            # Down moves the highlight; Tab completes to that command.
+            await pilot.press("down")
+            await pilot.pause()
+            assert app._slash_matches[app._slash_selected][0] == "/clear"
+            await pilot.press("tab")
+            await pilot.pause()
+            assert composer.text == "/clear"
+            assert composer.cursor_location == (0, len("/clear"))
+
+            # Enter on the exact highlighted command submits it (/clear).
+            await pilot.press("enter")
+            await pilot.pause()
+            assert composer.text == ""
+            fake_session.clear_history.assert_called()
+
+            # Enter on a partial command accepts it instead of submitting;
+            # /model takes an arg, so a trailing space is appended and the
+            # model picker does not open yet.
+            composer.insert("/mo")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert composer.text == "/model "
+
+            # Escape dismisses until the text changes.
+            composer.load_text("/c")
+            composer.move_cursor((0, 2))  # load_text parks cursor at 0; typed input appends
+            await pilot.pause()
+            assert app._slash_dropdown_visible() is True
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app._slash_dropdown_visible() is False
+            composer.insert("l")
+            await pilot.pause()
+            assert app._slash_dropdown_visible() is True
+
+            # Non-slash text never shows suggestions.
+            composer.load_text("hello")
+            await pilot.pause()
+            assert app._slash_dropdown_visible() is False
+
+            # Unknown command gets a did-you-mean hint.
+            notes: list[str] = []
+            app._post_system_note = notes.append  # type: ignore[method-assign]
+            app._handle_slash_command("/modl")
+            assert any("Did you mean /model" in n for n in notes)
+
+    asyncio.run(_run())
+
+
+def test_tui_workspace_slug_and_resume_path_resolution(tmp_path: Path) -> None:
+    from clichat.tui import ClichatTUI, tui_workspace_slug
+
+    assert tui_workspace_slug(tmp_path / "my proj") == tui_workspace_slug(tmp_path / "my proj")
+    assert tui_workspace_slug(tmp_path / "a") != tui_workspace_slug(tmp_path / "b")
+    slug = tui_workspace_slug(tmp_path / "my proj")
+    assert slug.startswith("my-proj-") and "/" not in slug
+
+    app = ClichatTUI(
+        manager=ModelManager(tmp_path),
+        workspace_root=tmp_path,
+        session_factory=lambda p: MagicMock(),
+        tui_session_dir=tmp_path / "tui-sessions",
+    )
+    saved = tmp_path / "tui-sessions" / "old-one.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text('{"messages": []}', encoding="utf-8")
+    assert app._resolve_resume_path("old-one") == saved
+    assert app._resolve_resume_path("old-one.json") == saved
+    assert app._resolve_resume_path(str(saved)) == saved
+    assert app._resolve_resume_path("missing") is None
+    assert app._resolve_resume_path("../evil") is None
+    assert app._resolve_resume_path("a/b") is None
+
+
+def _make_autosave_fake_session(fake_gguf: Path):
+    import json as _json
+
+    fake_session = MagicMock()
+    fake_session.ctx_size = 4096
+    fake_session.kv_type = "f16"
+    fake_session.last_stats = {"tokens_per_sec": 24.5}
+    fake_session.count_tokens.return_value = {"used": 100, "ctx_size": 4096}
+    fake_session.model_path = str(fake_gguf)
+    fake_session.branches = {"main": {}}
+    fake_session.messages = [
+        {"role": "system", "content": "agent prompt"},
+        {"role": "user", "content": "hello resume"},
+        {"role": "assistant", "content": "hi there"},
+    ]
+
+    def _save(path, backup=None):
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            _json.dumps(
+                {
+                    "version": 2,
+                    "model_name": fake_gguf.name,
+                    "model_path": str(fake_gguf),
+                    "messages": fake_session.messages,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    fake_session.save_session.side_effect = _save
+    return fake_session
+
+
+def test_tui_autosave_writes_and_prunes(tmp_path: Path) -> None:
+    import json
+
+    from clichat.tui import ClichatTUI
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fake_gguf = model_dir / "fake-model.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 32)
+    fake_session = _make_autosave_fake_session(fake_gguf)
+    tui_dir = tmp_path / "tui-sessions"
+
+    app = ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+        initial_model=fake_gguf,
+        tui_session_dir=tui_dir,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.session is fake_session
+
+            assert app._autosave_tui_session() is True
+            path = app._tui_autosave_path()
+            assert path.parent == tui_dir
+            data = json.loads(path.read_text(encoding="utf-8"))
+            assert [m["content"] for m in data["messages"]] == [
+                "agent prompt",
+                "hello resume",
+                "hi there",
+            ]
+
+            # Empty (system-only) history prunes the snapshot.
+            fake_session.messages = [{"role": "system", "content": "agent prompt"}]
+            assert app._autosave_tui_session() is False
+            assert not path.exists()
+            fake_session.messages = [
+                {"role": "system", "content": "agent prompt"},
+                {"role": "user", "content": "hello resume"},
+                {"role": "assistant", "content": "hi there"},
+            ]
+            assert app._autosave_tui_session() is True
+
+            # /resume with no screen argument opens the picker modal.
+            app._handle_slash_command("/resume")
+            await pilot.pause()
+            await pilot.pause()
+            assert app.screen.query_one("#resume-modal-list") is not None
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.pause()
+            assert app.screen.__class__.__name__ != "ResumeSelectModal"
+
+    asyncio.run(_run())
+
+
+def test_tui_resume_restores_messages_and_reautosaves(tmp_path: Path) -> None:
+    import json
+
+    from clichat.tui import ClichatTUI, UserMessageCard
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fake_gguf = model_dir / "fake-model.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 32)
+    fake_session = _make_autosave_fake_session(fake_gguf)
+
+    resumed_messages = [
+        {"role": "system", "content": "old agent prompt"},
+        {"role": "user", "content": "hello resume"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}],
+        },
+        {"role": "tool", "name": "read_file", "tool_call_id": "c1", "content": "file contents"},
+        {"role": "assistant", "content": "hi there, resumed answer"},
+    ]
+
+    def _load(path):
+        fake_session.messages = list(resumed_messages)
+        return {"model_missing": None}
+
+    fake_session.load_session.side_effect = _load
+
+    tui_dir = tmp_path / "tui-sessions"
+    tui_dir.mkdir()
+    saved = tui_dir / "old-session.json"
+    saved.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "model_name": fake_gguf.name,
+                "model_path": str(fake_gguf),
+                "messages": resumed_messages,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+        initial_model=fake_gguf,
+        tui_session_dir=tui_dir,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.session is fake_session
+
+            app._handle_slash_command("/resume old-session")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.pause()
+
+            assert app._busy is False
+            fake_session.load_session.assert_called_once()
+            assert fake_session.load_session.call_args.args[0] == saved
+            # Agent system prompt re-applied on top of the resumed history.
+            fake_session.set_system_prompt.assert_called()
+            # Transcript re-rendered: the resumed user turn is a card.
+            user_cards = app.query(UserMessageCard)
+            assert [c._text for c in user_cards] == ["hello resume"]
+            # Resume re-autosaves into this workspace's slot.
+            assert app._tui_autosave_path().exists()
+            data = json.loads(app._tui_autosave_path().read_text(encoding="utf-8"))
+            assert len(data["messages"]) == len(resumed_messages)
+
+            # Unknown name is a friendly no-op.
+            notes: list[str] = []
+            app._post_system_note = notes.append  # type: ignore[method-assign]
+            app._handle_slash_command("/resume nope")
+            assert any("No autosaved TUI session named 'nope'" in n for n in notes)
+
+    asyncio.run(_run())
+

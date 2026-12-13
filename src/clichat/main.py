@@ -1545,6 +1545,7 @@ def _launch_tui(
         initial_model=initial_path,
         auto_approve=auto_approve,
         show_thinking=show_thinking,
+        tui_session_dir=SESSION_DIR.parent / "tui",
     )
     tui_app.run()
 

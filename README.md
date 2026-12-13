@@ -39,6 +39,18 @@ shell completions, and prints a health report:
 ./install.sh --help     # options: --wheels, --no-dev, --test, --with-system, …
 ```
 
+With clichat also installed on a USB stick (a `~/clitool` clone plus the
+`/opt/clichat` install behind `/usr/local/bin/clichat`), `./update-paths.sh`
+syncs this repo to every copy on the stick — `src/` plus top-level project
+files, venvs untouched, each target's `src/` backed up first. It works from
+the host with the stick plugged in (`--mount` mounts it if needed) or booted
+from the stick, and fully offline:
+
+```bash
+./update-paths.sh --check --mount   # report which copies are stale
+./update-paths.sh --apply --mount   # update them all
+```
+
 ## Usage
 
 ### 1. Download a GGUF model

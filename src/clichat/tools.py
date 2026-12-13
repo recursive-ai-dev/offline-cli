@@ -14,7 +14,11 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .parsers import parse_all_tool_calls, split_reasoning_and_content
+from .parsers import (
+    collect_streamed_tool_response,
+    parse_all_tool_calls,
+    split_reasoning_and_content,
+)
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
@@ -269,10 +273,10 @@ def _open_sandbox_fd(
                         st = os.fstat(fd)
                         if expect_dir is False:
                             os.close(fd)
-                            raise IsADirectoryError(f"Not a file: {rel_path}")
+                            raise IsADirectoryError(f"Not a file: {rel_path}") from None
                         if not stat.S_ISDIR(st.st_mode):
                             os.close(fd)
-                            raise NotADirectoryError(f"Not a directory: {rel_path}")
+                            raise NotADirectoryError(f"Not a directory: {rel_path}") from None
                         return fd, resolved_root, "."
                     continue
                 if exc.errno == errno.ENOENT:
@@ -889,7 +893,7 @@ def _tool_list_files(args: Dict[str, Any], *, root: Path) -> str:
         os.close(target_fd)
 
     if len(entries) >= 100:
-        entries = entries[:100] + ["... (truncated at 100 entries)"]
+        entries = [*entries[:100], "... (truncated at 100 entries)"]
     return "\n".join(entries) if entries else "(empty)"
 
 
@@ -1224,94 +1228,20 @@ def parse_tool_calls_from_text(
     return parse_all_tool_calls(target, allowed_names=TOOL_NAMES)
 
 
-def collect_response_with_tool_calls(stream_or_dict: Any) -> Tuple[str, List[Dict[str, Any]]]:
-    """Consume a create_chat_completion stream or dict, extracting text and tool_calls."""
-    text_parts: List[str] = []
-    native_calls: Dict[int, Dict[str, Any]] = {}
+def collect_response_with_tool_calls(
+    stream_or_dict: Any, *, initial_in_thinking: bool = False
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Consume a create_chat_completion stream or dict, extracting text and tool_calls.
 
-    if isinstance(stream_or_dict, dict):
-        choices = stream_or_dict.get("choices") or []
-        if choices:
-            msg = choices[0].get("message") or {}
-            content = msg.get("content") or choices[0].get("text") or ""
-            if content:
-                text_parts.append(str(content))
-            raw_tcs = msg.get("tool_calls") or []
-            for idx, tc in enumerate(raw_tcs):
-                fn = tc.get("function") or {}
-                name = str(fn.get("name") or "").strip()
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    parsed_args = (
-                        json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    )
-                except Exception:
-                    parsed_args = {}
-                if name:
-                    native_calls[idx] = {
-                        "id": str(tc.get("id") or f"call_{idx + 1}"),
-                        "name": name,
-                        "arguments": parsed_args if isinstance(parsed_args, dict) else {},
-                    }
-    else:
-        try:
-            for chunk in stream_or_dict:
-                if not isinstance(chunk, dict):
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                content = delta.get("content") or ""
-                if content:
-                    text_parts.append(str(content))
-                for tc in delta.get("tool_calls") or []:
-                    idx = int(tc.get("index", 0))
-                    slot = native_calls.setdefault(
-                        idx, {"id": tc.get("id") or f"call_{idx + 1}", "name": "", "raw_args": ""}
-                    )
-                    if tc.get("id"):
-                        slot["id"] = str(tc["id"])
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        incoming_name = str(fn["name"])
-                        current_name = slot["name"]
-                        if not current_name:
-                            slot["name"] = incoming_name
-                        elif not (
-                            current_name == incoming_name
-                            or current_name.endswith(incoming_name)
-                            or incoming_name.startswith(current_name)
-                        ):
-                            slot["name"] = current_name + incoming_name
-                        elif incoming_name.startswith(current_name):
-                            slot["name"] = incoming_name
-                    if fn.get("arguments"):
-                        slot["raw_args"] += str(fn["arguments"])
-        finally:
-            if hasattr(stream_or_dict, "close"):
-                try:
-                    stream_or_dict.close()
-                except Exception:
-                    pass
-
-    raw_text = "".join(text_parts)
-    if native_calls:
-        resolved_calls: List[Dict[str, Any]] = []
-        for idx in sorted(native_calls.keys()):
-            slot = native_calls[idx]
-            if "arguments" in slot:
-                args = slot["arguments"]
-            else:
-                try:
-                    args = json.loads(slot["raw_args"] or "{}")
-                except Exception:
-                    args = {}
-            resolved_calls.append({
-                "id": slot["id"],
-                "name": slot["name"].strip(),
-                "arguments": args if isinstance(args, dict) else {},
-            })
-        return raw_text.strip(), resolved_calls
-
-    return parse_tool_calls_from_text(raw_text)
+    Delegates to the shared streaming collector (reasoning split, native
+    tool-call assembly, ``args_error`` reporting) and falls back to text
+    parsing of the visible content when no native calls were emitted.
+    """
+    collected = collect_streamed_tool_response(
+        stream_or_dict,
+        initial_in_thinking=initial_in_thinking,
+        allowed_tool_names=TOOL_NAMES,
+    )
+    if collected.calls:
+        return collected.visible.strip(), collected.calls
+    return parse_tool_calls_from_text(collected.visible)

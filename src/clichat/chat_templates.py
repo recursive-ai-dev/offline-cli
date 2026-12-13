@@ -13,7 +13,6 @@ from llama_cpp.llama_chat_format import Jinja2ChatFormatter
 
 from .tools import format_nonce_tool_envelope, model_supports_native_tools
 
-
 _SYS_PROBE_SENTINEL = "__CLICHAT_SYSTEM_SENTINEL_7F3A__"
 _USR_PROBE_SENTINEL = "__CLICHAT_USER_SENTINEL_9C2E__"
 _TOOL_PROBE_ID = "probe_call"
@@ -248,6 +247,17 @@ class ChatTemplateMixin:
         into a nonce-delimited untrusted envelope and coalesces adjacent
         ``role='tool'`` entries into a single message.
         """
+        # Private loop scaffolding markers never reach the model formatter.
+        if any(
+            isinstance(m, dict) and any(str(k).startswith("_clichat_") for k in m)
+            for m in messages
+        ):
+            messages = [
+                {k: v for k, v in m.items() if not str(k).startswith("_clichat_")}
+                if isinstance(m, dict)
+                else m
+                for m in messages
+            ]
         has_system = any(m.get("role") == "system" and str(m.get("content", "")).strip() for m in messages)
         if has_system:
             supported, fmt_label = self._supports_system_role()

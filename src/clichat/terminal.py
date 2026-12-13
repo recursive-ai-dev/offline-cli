@@ -14,6 +14,7 @@ from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS
 from .models import ModelManager
 from .prompts import list_prompt_profiles, profile_display_name
 from .rag import list_indexes
+from .runtime_settings import CTX_POLICIES, KV_TYPES, NUMA_MODES
 
 SLASH_COMMANDS: List[str] = [
     "/help",
@@ -34,8 +35,11 @@ SLASH_COMMANDS: List[str] = [
     "/compact",
     "/fork",
     "/branches",
+    "/branch-rename",
+    "/branch-delete",
     "/switch",
     "/tag",
+    "/pin",
     "/attach",
     "/index",
     "/rag",
@@ -76,10 +80,16 @@ SET_PARAM_KEYS: List[str] = [
     "seed",
     "threads",
     "threads_batch",
+    "batch_size",
+    "ubatch_size",
     "chat_format",
     "kv_type",
+    "mlock",
+    "numa",
     "ctx_policy",
+    "ctx_warn_pct",
     "markdown",
+    "speed",
 ]
 
 COMMON_CHAT_FORMATS: List[str] = [
@@ -242,15 +252,17 @@ def complete_candidates(
             if subkey in ("chat_format", "format"):
                 return [fmt for fmt in COMMON_CHAT_FORMATS if fmt.startswith(text)]
             if subkey == "kv_type":
-                return [k for k in ("f16", "q8_0", "q4_0") if k.startswith(text)]
+                return [k for k in KV_TYPES if k.startswith(text.lower())]
             if subkey == "ctx_policy":
-                return [p for p in ("error", "trim", "compact") if p.startswith(text)]
-            if subkey in ("markdown", "md", "speed"):
-                return [v for v in ("on", "off") if v.startswith(text)]
+                return [p for p in CTX_POLICIES if p.startswith(text.lower())]
+            if subkey == "numa":
+                return [n for n in NUMA_MODES if n.startswith(text.lower())]
+            if subkey in ("markdown", "md", "speed", "mlock"):
+                return [v for v in ("on", "off") if v.startswith(text.lower())]
         return []
 
     if cmd in ("/ctx-policy",) and arg_index == 1:
-        return [p for p in ("error", "trim", "compact") if p.startswith(text)]
+        return [p for p in CTX_POLICIES if p.startswith(text.lower())]
 
     if cmd in ("/markdown", "/md", "/speed", "/tools") and arg_index == 1:
         return [v for v in ("on", "off") if v.startswith(text)]
@@ -271,16 +283,19 @@ def complete_candidates(
     if cmd in ("/model", "/m", "/info") and arg_index == 1:
         if any(marker in text for marker in ("/", "\\", "~")):
             return _complete_filesystem_paths(text)
+        candidates: List[str] = []
+        low = text.lower()
+        if cmd == "/info" and "template".startswith(low):
+            candidates.append("template")
         if model_dir is not None:
             manager = ModelManager(model_dir)
             names = [manager.display_name(p) for p in manager.list_models()]
-            low = text.lower()
-            return [
+            candidates.extend(
                 n
                 for n in names
                 if n.lower().startswith(low) or Path(n).name.lower().startswith(low)
-            ]
-        return []
+            )
+        return candidates
 
     if cmd in ("/load", "/save") and arg_index == 1:
         if any(marker in text for marker in ("/", "\\", "~")):
@@ -295,9 +310,12 @@ def complete_candidates(
             return ["clear", *_complete_filesystem_paths(text)]
         return _complete_filesystem_paths(text)
 
-    if cmd == "/switch" and arg_index == 1:
+    if cmd in ("/switch", "/branch-rename", "/rename-branch", "/branch-delete", "/delete-branch") and arg_index == 1:
         branch_names = list(branches or ())
         return [b for b in branch_names if b.startswith(text)]
+
+    if cmd == "/recover" and arg_index == 1:
+        return [w for w in ("discard",) if w.startswith(text.lower())]
 
     if cmd == "/tag" and arg_index == 1:
         return [w for w in ("clear", "rm") if w.startswith(text.lower())]

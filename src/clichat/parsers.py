@@ -1,8 +1,12 @@
 """Multi-format reasoning (<think>, Gemma4 channels) and tool-call parsers."""
 
+import copy
 import json
 import re
-from typing import Any, Collection, Dict, List, Optional, Tuple
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple
 
 # Tag pairs for reasoning blocks across model families:
 # - <think>...</think> (Qwen3, Qwen3.5, LFM3, SmolLM3, DeepSeek-R1)
@@ -225,6 +229,248 @@ class StreamingReasoningParser:
         return max(0, len(text) - max_hold)
 
 
+# --------------------------------------------------------- shared tool loop utilities
+
+
+def parse_tool_arguments(raw: Any) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Return ``(arguments, error)`` for a native tool-call arguments payload.
+
+    Errors are returned (not swallowed) so loops can feed them back to the
+    model for self-correction instead of executing with empty arguments.
+    """
+    if isinstance(raw, dict):
+        return raw, None
+    text = raw if isinstance(raw, str) else "{}"
+    try:
+        parsed = json.loads(text or "{}")
+    except Exception as exc:
+        return {}, f"arguments were not valid JSON ({exc}). Received: {text[:300]}"
+    if not isinstance(parsed, dict):
+        return {}, f"arguments must be a JSON object, got {type(parsed).__name__}"
+    return parsed, None
+
+
+def _type_name(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def validate_tool_arguments(
+    name: str, args: Dict[str, Any], schemas: Any
+) -> Optional[str]:
+    """Validate ``args`` against the tool's JSON schema; return an error or None.
+
+    Catches missing required arguments and primitive type mismatches before
+    any approval prompt is shown, so the loop can feed the problem back to
+    the model as an ``args_error``. Deliberately permissive otherwise
+    (unknown properties and nested shapes are left to the executor).
+    """
+    fn = None
+    for item in schemas or []:
+        candidate = (item.get("function") or {}) if isinstance(item, dict) else {}
+        if candidate.get("name") == name:
+            fn = candidate
+            break
+    if fn is None:
+        return None  # unknown-tool handling lives in the loops
+    params = fn.get("parameters") or {}
+    properties = params.get("properties") or {}
+    required = params.get("required") or []
+    missing = [key for key in required if key not in args or args.get(key) is None]
+    if missing:
+        return f"missing required argument(s): {', '.join(missing)}"
+    for key, value in args.items():
+        spec = properties.get(key)
+        if not isinstance(spec, dict):
+            continue
+        expected = spec.get("type")
+        if expected is None or value is None:
+            continue
+        actual = _type_name(value)
+        if expected == "number" and actual in ("integer", "number"):
+            continue
+        if actual != expected:
+            return f"argument '{key}' must be of type {expected}, got {actual}"
+    return None
+
+
+TOOL_OUTPUT_CHAR_LIMIT = 12000
+
+
+def cap_tool_output(text: str, limit: int = TOOL_OUTPUT_CHAR_LIMIT) -> str:
+    """Bound a tool result before it enters the context window (head+tail kept)."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    omitted = len(text) - limit
+    return (
+        text[:head]
+        + f"\n...[tool output truncated: {omitted} chars omitted]...\n"
+        + text[-tail:]
+    )
+
+
+def _merge_tool_name(current: str, incoming: str) -> str:
+    """Merge a streamed tool-name fragment, tolerating backends that resend
+    the full (or growing) name on every chunk instead of fragments."""
+    if not current:
+        return incoming
+    if not incoming or incoming == current:
+        return current
+    if incoming.startswith(current):
+        return incoming
+    if current.startswith(incoming) or current.endswith(incoming):
+        return current
+    return current + incoming
+
+
+@dataclass
+class CollectedToolResponse:
+    """One model round: reasoning, visible content, and native tool calls."""
+
+    thinking: str = ""
+    visible: str = ""
+    calls: List[Dict[str, Any]] = field(default_factory=list)
+    cancelled: bool = False
+    first_token_at: Optional[float] = None
+
+
+def collect_streamed_tool_response(
+    stream: Any,
+    *,
+    initial_in_thinking: bool = False,
+    on_thinking_delta: Optional[Callable[[str], None]] = None,
+    on_content_delta: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    allowed_tool_names: Optional[Collection[str]] = None,
+) -> CollectedToolResponse:
+    """Consume a ``create_chat_completion`` stream/dict (the one shared collector).
+
+    Splits reasoning from visible content via :class:`StreamingReasoningParser`,
+    assembles streamed native ``tool_calls`` deltas (multiple resend styles),
+    and parses arguments with :func:`parse_tool_arguments` so malformed JSON
+    surfaces as ``args_error`` on the call instead of silently becoming ``{}``.
+    """
+    result = CollectedToolResponse()
+    thinking_parts: List[str] = []
+    visible_parts: List[str] = []
+    slots: Dict[int, Dict[str, Any]] = {}
+    id_to_idx: Dict[str, int] = {}
+    parser = StreamingReasoningParser(initial_in_thinking=initial_in_thinking)
+
+    def emit(pieces: List[Tuple[str, str]]) -> None:
+        for kind, piece in pieces:
+            if result.first_token_at is None:
+                result.first_token_at = time.perf_counter()
+            if kind == "thinking":
+                thinking_parts.append(piece)
+                if on_thinking_delta is not None:
+                    on_thinking_delta(piece)
+            else:
+                visible_parts.append(piece)
+                if on_content_delta is not None:
+                    on_content_delta(piece)
+
+    def note_token() -> None:
+        if result.first_token_at is None:
+            result.first_token_at = time.perf_counter()
+
+    try:
+        if isinstance(stream, dict):
+            choices = stream.get("choices") or []
+            if choices:
+                msg = choices[0].get("message") or {}
+                text_val = str(msg.get("content") or choices[0].get("text") or "")
+                if text_val:
+                    emit(parser.feed(text_val) + parser.flush())
+                for i, tc in enumerate(msg.get("tool_calls") or []):
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "").strip()
+                    if not name:
+                        continue
+                    args, err = parse_tool_arguments(fn.get("arguments") or "{}")
+                    result.calls.append({
+                        "id": str(tc.get("id") or f"call_{i + 1}"),
+                        "name": name, "arguments": args, "args_error": err,
+                    })
+                if result.calls:
+                    note_token()
+        else:
+            for chunk in stream:
+                if cancel_event is not None and cancel_event.is_set():
+                    result.cancelled = True
+                    break
+                if not isinstance(chunk, dict):
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                piece_raw = delta.get("content") or ""
+                if piece_raw:
+                    emit(parser.feed(str(piece_raw)))
+                for tc in delta.get("tool_calls") or []:
+                    note_token()
+                    idx = tc.get("index")
+                    if idx is None:
+                        tid = str(tc.get("id") or "")
+                        idx = id_to_idx.get(tid) if tid in id_to_idx else (max(slots) + 1 if slots else 0)
+                    idx = int(idx)
+                    if tc.get("id"):
+                        id_to_idx[str(tc["id"])] = idx
+                    slot = slots.setdefault(idx, {
+                        "id": str(tc.get("id") or f"call_{idx + 1}"),
+                        "name": "", "name_parts": [], "raw_args": "",
+                    })
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        incoming = str(fn["name"])
+                        slot["name_parts"].append(incoming)
+                        slot["name"] = _merge_tool_name(slot["name"], incoming)
+                    if fn.get("arguments"):
+                        slot["raw_args"] += str(fn["arguments"])
+            emit(parser.flush())
+        if slots:
+            for idx in sorted(slots):
+                slot = slots[idx]
+                name = slot["name"].strip()
+                # Some backends resend the full name per chunk in pieces the
+                # merge above cannot reconcile; recover the first full name.
+                if allowed_tool_names is not None and name not in allowed_tool_names:
+                    for part in slot["name_parts"]:
+                        if part.strip() in allowed_tool_names:
+                            name = part.strip()
+                            break
+                args, err = parse_tool_arguments(slot["raw_args"] or "{}")
+                result.calls.append({
+                    "id": slot["id"], "name": name, "arguments": args, "args_error": err,
+                })
+    finally:
+        if hasattr(stream, "close"):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    result.thinking = "".join(thinking_parts).strip()
+    result.visible = "".join(visible_parts)
+    return result
+
+
 # String-schema parameter names that should never be coerced
 _STRING_SCHEMA_PARAMS = {
     "path", "content", "old_string", "new_string", "command", "query",
@@ -427,6 +673,97 @@ def _normalize_call(
     return {"id": f"call_{idx}", "name": cleaned_name, "arguments": args}
 
 
+_FENCE_OPEN_RE = re.compile(r"```(?:tool_call|json)\s*")
+_FENCE_CLOSE_RE = re.compile(r"\s*```")
+
+
+def _call_from_parsed_json(
+    parsed: Any, idx: int, allowed_names: Optional[Collection[str]]
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(parsed, dict):
+        return None
+    fn_name = parsed.get("name") or parsed.get("tool")
+    raw_args = parsed.get("arguments")
+    if raw_args is None and isinstance(parsed.get("params"), dict):
+        raw_args = parsed["params"]
+    return _normalize_call(fn_name, raw_args, idx, allowed_names)
+
+
+def _scan_anchor_json_calls(
+    cleaned: str,
+    calls: List[Dict[str, Any]],
+    allowed_names: Optional[Collection[str]],
+) -> str:
+    """Extract JSON tool calls by anchor + ``raw_decode`` (balanced-brace safe).
+
+    Anchors are located textually (``<tool_call>``, fenced blocks,
+    ``<|python_tag|>``); the JSON object is decoded from the first ``{``
+    after the anchor, so nested braces/quotes in arguments cannot truncate
+    the match the way regex ``\\{.*?\\}`` groups did. Claimed spans are
+    removed from the cleaned text; earlier anchor types take precedence.
+    """
+    decoder = json.JSONDecoder()
+    claimed: List[Tuple[int, int]] = []
+
+    def overlaps(start: int, end: int) -> bool:
+        return any(start < c_end and end > c_start for c_start, c_end in claimed)
+
+    def try_decode(brace: int) -> Tuple[Any, int]:
+        parsed, end = decoder.raw_decode(cleaned[brace:])
+        return parsed, brace + end
+
+    def scan_tag(tag: str, close_re: Optional[re.Pattern] = None) -> None:
+        pos = 0
+        while True:
+            at = cleaned.find(tag, pos)
+            if at < 0:
+                break
+            pos = at + len(tag)
+            if overlaps(at, at + len(tag)):
+                continue
+            brace = cleaned.find("{", at + len(tag))
+            if brace < 0:
+                break
+            try:
+                parsed, end = try_decode(brace)
+            except Exception:
+                continue
+            close = close_re.match(cleaned, end) if close_re else None
+            span_end = close.end() if close else end
+            if overlaps(at, span_end):
+                continue
+            norm = _call_from_parsed_json(parsed, len(calls) + 1, allowed_names)
+            if norm is not None:
+                calls.append(norm)
+                claimed.append((at, span_end))
+                pos = span_end
+
+    # Precedence matches the previous regex order: <tool_call> JSON first,
+    # then fenced blocks, then <|python_tag|>.
+    scan_tag("<tool_call>", re.compile(r"\s*</tool_call>"))
+    for m in _FENCE_OPEN_RE.finditer(cleaned):
+        brace = cleaned.find("{", m.end())
+        if brace < 0:
+            continue
+        try:
+            parsed, end = try_decode(brace)
+        except Exception:
+            continue
+        close = _FENCE_CLOSE_RE.match(cleaned, end)
+        span_end = close.end() if close else end
+        if overlaps(m.start(), span_end):
+            continue
+        norm = _call_from_parsed_json(parsed, len(calls) + 1, allowed_names)
+        if norm is not None:
+            calls.append(norm)
+            claimed.append((m.start(), span_end))
+    scan_tag("<|python_tag|>")
+
+    for start, end in sorted(claimed, reverse=True):
+        cleaned = cleaned[:start] + cleaned[end:]
+    return cleaned
+
+
 def parse_all_tool_calls(
     text: str,
     *,
@@ -473,33 +810,9 @@ def parse_all_tool_calls(
         for m in reversed(kept):
             cleaned = cleaned[: m.start()] + cleaned[m.end() :]
 
-    # 3. JSON inside <tool_call>, fenced blocks, or <|python_tag|>
-    # Use json.JSONDecoder().raw_decode for balanced brace extraction instead of regex.
-    decoder = json.JSONDecoder()
-    for pattern in (_TOOL_CALL_JSON_RE, _FENCED_TOOL_RE, _PYTHON_TAG_RE):
-        matches = list(pattern.finditer(cleaned))
-        if not matches:
-            continue
-        kept = []
-        for m in matches:
-            json_text = m.group(1)
-            try:
-                # Use raw_decode to parse balanced JSON object, ignoring trailing text
-                parsed, _ = decoder.raw_decode(json_text)
-            except Exception:
-                continue
-            if not isinstance(parsed, dict):
-                continue
-            fn_name = parsed.get("name") or parsed.get("tool")
-            raw_args = parsed.get("arguments")
-            if raw_args is None and isinstance(parsed.get("params"), dict):
-                raw_args = parsed["params"]
-            norm = _normalize_call(fn_name, raw_args, len(calls) + 1, allowed_names)
-            if norm is not None:
-                calls.append(norm)
-                kept.append(m)
-        for m in reversed(kept):
-            cleaned = cleaned[: m.start()] + cleaned[m.end() :]
+    # 3. JSON inside <tool_call>, fenced blocks, or <|python_tag|>:
+    # anchor + raw_decode extraction (balanced-brace safe; see _scan_anchor_json_calls).
+    cleaned = _scan_anchor_json_calls(cleaned, calls, allowed_names)
 
     # 4. Bare JSON object fallback
     if not calls:
@@ -583,7 +896,7 @@ class ToolLoopDetector:
         if len(self._history) >= self.warning_call_threshold:
             recent = self._history[-self.warning_call_threshold:]
             if all(h == recent[0] for h in recent):
-                call_sig, outcome_hash = recent[0]
+                call_sig, _outcome_hash = recent[0]
                 return (
                     f"[Loop warning: identical tool call '{call_sig}' with same outcome "
                     f"repeated {self.warning_call_threshold} times. Try a different approach.]"
@@ -655,3 +968,91 @@ def looks_unfinished(text: str) -> bool:
         return False
     last = tail.splitlines()[-1][-300:]
     return bool(_UNFINISHED_RE.search(last))
+
+
+# ------------------------------------------------- persisted tool transcripts
+#
+# Intra-turn convo lists contain scaffolding user messages (continue nudges,
+# finalize instructions, trim tombstones) that exist only to steer the current
+# turn. Canonical tool exchanges (assistant tool_calls + tool results) are
+# worth retaining in session history so later turns, save/load, /compact and
+# /edit replay can see what the agent actually did. Loops mark scaffolding
+# with TOOL_TRANSCRIPT_SCAFFOLD_KEY; the extractor drops it (plus legacy
+# unmarked nudges/tombstones), strips private keys, caps retained tool
+# output, and drops oldest exchanges past a total-char budget.
+
+TOOL_TRANSCRIPT_SCAFFOLD_KEY = "_clichat_scaffold"
+RETAINED_TOOL_OUTPUT_CHARS = 4000
+_CONTEXT_TRIMMED_PREFIX = "[Context trimmed:"
+
+
+def _is_transcript_scaffold(msg: Dict[str, Any]) -> bool:
+    if msg.get(TOOL_TRANSCRIPT_SCAFFOLD_KEY):
+        return True
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    text = "" if content is None else str(content)
+    return text == CONTINUE_NUDGE or text.startswith(_CONTEXT_TRIMMED_PREFIX)
+
+
+def extract_retained_tool_transcript(
+    convo: List[Dict[str, Any]],
+    *,
+    start_index: int,
+    max_total_chars: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Return the persistable tool-exchange slice of an intra-turn convo.
+
+    Drops scaffolding/nudge/tombstone user messages and private
+    ``_clichat_*`` keys, normalizes ``None`` content to ``""``, caps each
+    retained tool result at :data:`RETAINED_TOOL_OUTPUT_CHARS`, and — when
+    ``max_total_chars`` is exceeded — drops oldest exchanges whole (never
+    leaving orphan tool results), leaving a tombstone user note.
+    """
+    retained: List[Dict[str, Any]] = []
+    for msg in convo[max(0, start_index) :]:
+        if not isinstance(msg, dict) or _is_transcript_scaffold(msg):
+            continue
+        clean = {
+            k: copy.deepcopy(v)
+            for k, v in msg.items()
+            if not str(k).startswith("_clichat_")
+        }
+        clean["role"] = str(clean.get("role") or "")
+        content = clean.get("content")
+        clean["content"] = "" if content is None else str(content)
+        if clean["role"] == "tool":
+            clean["content"] = cap_tool_output(
+                clean["content"], limit=RETAINED_TOOL_OUTPUT_CHARS
+            )
+        if (
+            clean["role"] == "assistant"
+            and not clean["content"].strip()
+            and not clean.get("tool_calls")
+        ):
+            continue
+        retained.append(clean)
+
+    if max_total_chars and max_total_chars > 0:
+        def _size(m: Dict[str, Any]) -> int:
+            size = len(str(m.get("content") or ""))
+            if m.get("tool_calls"):
+                size += len(json.dumps(m["tool_calls"], default=str))
+            return size
+
+        dropped = 0
+        while retained and sum(_size(m) for m in retained) > max_total_chars:
+            retained.pop(0)
+            dropped += 1
+            while retained and retained[0].get("role") == "tool":
+                retained.pop(0)
+        if dropped and retained:
+            retained.insert(0, {
+                "role": "user",
+                "content": (
+                    f"[Context trimmed: {dropped} earlier tool exchange "
+                    "message(s) omitted from persisted transcript.]"
+                ),
+            })
+    return retained

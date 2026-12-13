@@ -33,7 +33,9 @@ from .chat_templates import ChatTemplateMixin
 from .context_window import ContextOverflowError, ContextWindowMixin
 from .rag import format_rag_prompt, query_index
 from .runtime_settings import (
-    CTX_POLICIES,  # re-exported for backward compat (read by main.py)
+    CTX_POLICIES as CTX_POLICIES,  # re-exported for backward compat (read by main.py)
+)
+from .runtime_settings import (
     KV_TYPES,
     NUMA_MODES,
     _is_finite_number,
@@ -47,9 +49,9 @@ from .session_store import (
     SessionStoreMixin,
     _normalize_tags,
     _utc_now_iso,
-    filter_sessions,
-    inspect_session_file,
 )
+from .session_store import filter_sessions as filter_sessions
+from .session_store import inspect_session_file as inspect_session_file
 from .tool_loop import ToolLoopMixin
 from .tools import execute_local_tool
 
@@ -364,6 +366,13 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         """Set context overflow policy ('error', 'trim', 'compact')."""
         self.ctx_policy = _normalize_ctx_policy(policy)
         return self.ctx_policy
+
+    def set_ctx_warn_pct(self, value: int) -> int:
+        """Set context warning watermark percentage (1-100)."""
+        if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 100):
+            raise ValueError("ctx_warn_pct must be an integer between 1 and 100")
+        self.ctx_warn_pct = value
+        return self.ctx_warn_pct
 
     def apply_preset(self, preset_values: Dict[str, Any], name: Optional[str] = None) -> Dict[str, Any]:
         """Apply a dictionary of sampling settings from a named preset."""
@@ -739,13 +748,30 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         if len(self.messages) <= start_idx:
             raise ValueError("No conversation turn to regenerate")
 
-        rollback_assistant: Optional[dict] = None
-        if self.messages[-1].get("role") == "assistant":
-            if len(self.messages) - 1 <= start_idx or self.messages[-2].get("role") != "user":
-                raise ValueError("No user message to regenerate from")
-            rollback_assistant = self.messages.pop()
-        elif self.messages[-1].get("role") != "user":
+        # Locate the user prompt owning the trailing turn without mutating
+        # history, so a failed regeneration leaves messages intact. Trailing
+        # persisted tool exchanges / trim tombstones after that prompt are
+        # dropped before regenerating.
+        prompt_idx: Optional[int] = None
+        for idx in range(len(self.messages) - 1, start_idx - 1, -1):
+            entry = self.messages[idx]
+            role = entry.get("role")
+            if role == "user" and not str(entry.get("content") or "").startswith(
+                "[Context trimmed:"
+            ):
+                prompt_idx = idx
+                break
+            if role in ("assistant", "tool"):
+                continue
+            break
+        if prompt_idx is None:
             raise ValueError("No user message to regenerate from")
+        rollback_assistant: Optional[dict] = None
+        if self.messages[-1].get("role") == "assistant" and not self.messages[-1].get(
+            "tool_calls"
+        ):
+            rollback_assistant = dict(self.messages[-1])
+        del self.messages[prompt_idx + 1 :]
 
         return self._stream_current_messages(
             pop_user_on_empty_error=False,
@@ -763,12 +789,29 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         for _ in range(count):
             if len(self.messages) <= start_idx:
                 break
-            if self.messages[-1].get("role") == "assistant":
+            removed_any = False
+            # Trailing assistant/tool run: final reply plus any persisted
+            # tool exchanges belonging to this turn.
+            while (
+                len(self.messages) > start_idx
+                and self.messages[-1].get("role") in ("assistant", "tool")
+            ):
                 self.messages.pop()
-                if len(self.messages) > start_idx and self.messages[-1].get("role") == "user":
-                    self.messages.pop()
-            else:
+                removed_any = True
+            if (
+                len(self.messages) > start_idx
+                and self.messages[-1].get("role") == "user"
+                and str(self.messages[-1].get("content") or "").startswith(
+                    "[Context trimmed:"
+                )
+            ):
                 self.messages.pop()
+                removed_any = True
+            if len(self.messages) > start_idx and self.messages[-1].get("role") == "user":
+                self.messages.pop()
+                removed_any = True
+            if not removed_any:
+                break
             removed += 1
         if removed:
             self._sync_active_branch(touch=True)
@@ -803,6 +846,11 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
                 "replay_prompts": [],
             }
 
+        if role == "tool" or self.messages[pos].get("tool_calls"):
+            raise ValueError(
+                "Cannot edit a tool-call message; edit the preceding user prompt instead"
+            )
+
         if role == "user":
             if self.llm is None:
                 raise RuntimeError("Model is not loaded. Use /context <size> to reload.")
@@ -812,6 +860,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
                     str(m.get("content", ""))
                     for m in self.messages[pos + 1 :]
                     if m.get("role") == "user"
+                    and not str(m.get("content") or "").startswith("[Context trimmed:")
                 ]
                 if do_replay
                 else []
@@ -833,6 +882,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
                     str(m.get("content", ""))
                     for m in self.messages[pos + 1 :]
                     if m.get("role") == "user"
+                    and not str(m.get("content") or "").startswith("[Context trimmed:")
                 ]
                 if do_replay
                 else []
@@ -973,6 +1023,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
             "numa": self.numa,
             "ctx_size": self.ctx_size,
             "ctx_policy": self.ctx_policy,
+            "ctx_warn_pct": self.ctx_warn_pct,
             "chat_format": active_chat_format,
             "system_prompt": self.system_prompt,
             "char_prompt": self.char_prompt,

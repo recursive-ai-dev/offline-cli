@@ -34,9 +34,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ._atomic import atomic_write_text
 from .parsers import parse_all_tool_calls, split_reasoning_and_content
+from .tools import TOOL_NAMES as READONLY_TOOL_NAMES
+from .tools import TOOL_SCHEMAS as READONLY_TOOL_SCHEMAS
 from .tools import (
-    TOOL_NAMES as READONLY_TOOL_NAMES,
-    TOOL_SCHEMAS as READONLY_TOOL_SCHEMAS,
     _resolve_sandbox_path,  # noqa: F401  (re-exported for compatibility)
     execute_local_tool,
     sandbox_mutate_text_file,
@@ -220,9 +220,9 @@ _NETWORK_ISOLATION_MODE = "auto"   # "off" | "auto" | "required"
 def set_network_isolation(mode: str) -> None:
     """Configure kernel-enforced offline mode for run_command.
 
-    off      – never wrap (blocklists + approval only).
-    auto     – wrap when `unshare -Urn` is available (default).
-    required – refuse to run commands if isolation is unavailable.
+    off      - never wrap (blocklists + approval only).
+    auto     - wrap when `unshare -Urn` is available (default).
+    required - refuse to run commands if isolation is unavailable.
     """
     global _NETWORK_ISOLATION_MODE
     if mode not in ("off", "auto", "required"):
@@ -253,6 +253,7 @@ def _netns_prefix(mode: str) -> Optional[Tuple[str, ...]]:
         try:
             probe = subprocess.run(
                 [*candidate, "true"],
+                check=False,
                 stdin=subprocess.DEVNULL, capture_output=True,
                 timeout=4, close_fds=True,
             )
@@ -319,7 +320,7 @@ def _make_unified_diff(rel_path: str, old_text: str, new_text: str, *, max_lines
     )
     if len(lines) > max_lines:
         omitted = len(lines) - max_lines
-        lines = lines[:max_lines] + [f"... ({omitted} more diff lines omitted)"]
+        lines = [*lines[:max_lines], f"... ({omitted} more diff lines omitted)"]
     return "\n".join(lines)
 
 
@@ -640,7 +641,7 @@ def _validate_command_stage(argv: List[str], *, resolved_root: Path) -> Tuple[Li
                 continue
             if a.startswith("-") and not a.startswith("--"):
                 letters = a[1:]
-                if letters and all(l in "i0u" for l in letters):
+                if letters and all(ch in "i0u" for ch in letters):
                     if "u" in letters:
                         rest = letters[letters.find("u") + 1:]
                         idx += 1 if rest else 2
@@ -679,9 +680,9 @@ def _validate_command_stage(argv: List[str], *, resolved_root: Path) -> Tuple[Li
     short_eval = _SHORT_EVAL_LETTERS.get(effective_base, "")
     long_eval = _LONG_EVAL_FLAGS.get(effective_base, frozenset())
 
-    for pos, arg in enumerate(rest):
+    for arg in rest:
         if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
-            if any(l in short_eval for l in arg[1:]):
+            if any(ch in short_eval for ch in arg[1:]):
                 raise PermissionError(
                     f"Inline code evaluation flag '{arg}' on '{effective_base}' is blocked in run_command"
                 )
@@ -963,6 +964,7 @@ def get_git_branch(root: Path) -> Optional[str]:
     try:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "branch", "--show-current"],
+            check=False,
             cwd=str(root), stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=2, close_fds=True,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},

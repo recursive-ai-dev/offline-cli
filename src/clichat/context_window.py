@@ -5,7 +5,12 @@ calculation, local summarization/compaction, oldest-turn trimming, context
 preparation for chat, and tool-loop context trimming.
 """
 
+import hashlib
+import json
+import re
 from typing import List, Optional
+
+from .parsers import CONTINUE_NUDGE
 
 
 class ContextOverflowError(ValueError):
@@ -55,9 +60,14 @@ class ContextWindowMixin:
         }
 
         def _format_block(items: List[dict]) -> str:
-            return "\n\n".join(
-                f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}" for m in items
-            )
+            parts: List[str] = []
+            for m in items:
+                text = str(m.get("content") or "")
+                if m.get("tool_calls"):
+                    rendered = json.dumps(m["tool_calls"], default=str)[:2000]
+                    text = f"{text}\n{rendered}" if text else rendered
+                parts.append(f"{m.get('role', 'user').capitalize()}: {text}")
+            return "\n\n".join(parts)
 
         def _run_summary_call(transcript_text: str) -> str:
             extra = f"\nFocus instructions: {instructions.strip()}" if instructions and instructions.strip() else ""
@@ -84,7 +94,7 @@ class ContextWindowMixin:
         chunks: List[List[dict]] = []
         current_chunk: List[dict] = []
         for msg in messages_to_summarize:
-            candidate = current_chunk + [msg]
+            candidate = [*current_chunk, msg]
             candidate_msgs = [sys_msg, {"role": "user", "content": _format_block(candidate)}]
             est_tokens = self._count_messages_tokens(candidate_msgs)["used"]
             if current_chunk and est_tokens > chunk_budget:
@@ -133,10 +143,7 @@ class ContextWindowMixin:
         if keep_msgs > 0 and len(non_system) > keep_msgs:
             kept = non_system[-keep_msgs:]
             to_compact = non_system[:-keep_msgs]
-        elif exclude_trailing_user:
-            kept = []
-            to_compact = non_system
-        elif len(non_system) >= 2:
+        elif exclude_trailing_user or len(non_system) >= 2:
             kept = []
             to_compact = non_system
         else:
@@ -144,6 +151,16 @@ class ContextWindowMixin:
 
         if not to_compact:
             return None
+
+        # A kept tail sliced mid-turn must not start with orphan tool
+        # exchanges whose user prompt was compacted away.
+        while kept and (
+            kept[0].get("role") == "tool"
+            or (kept[0].get("role") == "assistant" and kept[0].get("tool_calls"))
+            or str(kept[0].get("content") or "").startswith("[Context trimmed:")
+        ):
+            kept.pop(0)
+
         if (
             exclude_trailing_user
             and len(to_compact) == 2
@@ -177,22 +194,31 @@ class ContextWindowMixin:
         }
 
     def _drop_oldest_turn(self, *, protect_last: int = 1) -> bool:
-        """Drop the oldest non-system turn without touching system prompt or protected tail."""
+        """Drop the oldest non-system turn without touching system prompt or protected tail.
+
+        Exchange-aware: a turn is the leading user prompt plus every
+        following assistant/tool message (persisted tool exchanges, trim
+        tombstones, final reply) up to the next user prompt, so dropping a
+        tool turn never orphans its tool results.
+        """
         self._ensure_system_message()
         start_idx = 1 if (self.messages and self.messages[0].get("role") == "system") else 0
-        limit = len(self.messages) - max(0, protect_last)
-        if limit <= start_idx:
+        if len(self.messages) - max(0, protect_last) <= start_idx:
             return False
 
-        first_role = self.messages[start_idx].get("role")
-        if (
-            first_role == "user"
-            and start_idx + 1 < limit
-            and self.messages[start_idx + 1].get("role") == "assistant"
-        ):
-            del self.messages[start_idx : start_idx + 2]
-        else:
-            del self.messages[start_idx]
+        del self.messages[start_idx]
+        while start_idx < len(self.messages) - max(0, protect_last):
+            nxt = self.messages[start_idx]
+            role = nxt.get("role")
+            if role in ("assistant", "tool"):
+                del self.messages[start_idx]
+                continue
+            if role == "user" and str(nxt.get("content") or "").startswith(
+                "[Context trimmed:"
+            ):
+                del self.messages[start_idx]
+                continue
+            break
         return True
 
     def _prepare_context_for_chat(self) -> None:
@@ -279,43 +305,135 @@ class ContextWindowMixin:
                 f"{self.ctx_size - used} remaining for generation)"
             )
 
+    def _estimate_message_tokens(self, msg: dict) -> int:
+        """Approximate token count for one message, cached per session.
+
+        Used only to decide how many exchanges to drop during tool-loop
+        trimming; exact template-aware counting still gates the result.
+        """
+        cache = getattr(self, "_msg_token_cache", None)
+        if cache is None:
+            cache = {}
+            self._msg_token_cache = cache
+        elif len(cache) > 5000:
+            cache.clear()
+        content = msg.get("content")
+        parts = [str(msg.get("role", "")), content if isinstance(content, str) else ""]
+        if msg.get("tool_calls"):
+            parts.append(json.dumps(msg["tool_calls"], sort_keys=True, default=str))
+        key_text = "\n".join(parts)
+        key = hashlib.md5(key_text.encode("utf-8", errors="ignore")).hexdigest()
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        count = self._count_text_tokens(key_text, add_bos=False, special=False)
+        if count is None:
+            count = max(1, (len(key_text) + 3) // 4)
+        cache[key] = count
+        return count
+
     def _trim_tool_loop_context(self, convo: List[dict], budget: int) -> None:
         """
         Keep tool-loop messages inside budget without ever dropping system or initial user prompt.
 
-        Trims oldest intermediate assistant(tool_call) + tool/user(tool result) exchanges.
+        Trims oldest intermediate assistant(tool_call) + tool/user(tool result) exchanges,
+        leaving a tombstone note so the model knows earlier exchanges were omitted
+        (instead of silently re-reading files it already saw). Token accounting is
+        estimate-guided with cached per-message counts, with exact template-aware
+        recounts only at the end (and correction passes if estimates undershot).
+        The final exact count is stashed on ``self._last_trim_token_count`` for callers.
         """
         protected_prefix = 1 if (convo and convo[0].get("role") == "system") else 0
         # Also protect the initial user prompt right after system.
         if protected_prefix < len(convo) and convo[protected_prefix].get("role") == "user":
             protected_prefix += 1
+        # An existing tombstone from an earlier trim round is protected too.
+        tombstone_idx: Optional[int] = None
+        if protected_prefix < len(convo):
+            first = convo[protected_prefix]
+            if str(first.get("content", "")).startswith("[Context trimmed:"):
+                tombstone_idx = protected_prefix
+                protected_prefix += 1
 
-        while len(convo) > protected_prefix + 2:
-            info = self._count_messages_tokens(convo)
-            if info["used"] <= budget:
-                return
-            if self.ctx_policy == "error":
-                raise ContextOverflowError(
-                    f"Tool loop uses {info['used']} tokens, exceeding budget of {budget} "
-                    f"(ctx_size={self.ctx_size})"
-                )
-            # Drop oldest intermediate assistant + following tool/user result entries.
+        def is_exchange_tail(entry: dict) -> bool:
+            role = entry.get("role")
+            if role == "tool":
+                return True
+            if role == "user":
+                content = str(entry.get("content", ""))
+                return content.startswith("[Tool result:") or content == CONTINUE_NUDGE
+            return False
+
+        def drop_oldest_exchange() -> int:
+            """Delete the exchange at protected_prefix; return estimated tokens freed (0 if none)."""
+            if len(convo) <= protected_prefix:
+                return 0
+            freed = self._estimate_message_tokens(convo[protected_prefix])
             del convo[protected_prefix]
-            while protected_prefix < len(convo):
-                entry = convo[protected_prefix]
-                role = entry.get("role")
-                if role != "tool" and not (
-                    role == "user"
-                    and str(entry.get("content", "")).startswith("[Tool result:")
-                ):
-                    break
+            while protected_prefix < len(convo) and is_exchange_tail(convo[protected_prefix]):
+                freed += self._estimate_message_tokens(convo[protected_prefix])
                 del convo[protected_prefix]
+            return freed
 
-        final_info = self._count_messages_tokens(convo)
-        if final_info["used"] >= self.ctx_size or (
-            self.ctx_policy == "error" and final_info["used"] > budget
+        def set_tombstone(total: int) -> None:
+            nonlocal tombstone_idx, protected_prefix
+            text = (
+                f"[Context trimmed: {total} earlier tool exchange(s) "
+                f"omitted to fit the context window.]"
+            )
+            if tombstone_idx is not None:
+                convo[tombstone_idx] = {**convo[tombstone_idx], "content": text}
+            else:
+                convo.insert(protected_prefix, {"role": "user", "content": text})
+                tombstone_idx = protected_prefix
+                protected_prefix += 1
+
+        exact_used = self._count_messages_tokens(convo)["used"]
+        self._last_trim_token_count = exact_used
+        if exact_used <= budget:
+            return
+        if self.ctx_policy == "error":
+            raise ContextOverflowError(
+                f"Tool loop uses {exact_used} tokens, exceeding budget of {budget} "
+                f"(ctx_size={self.ctx_size})"
+            )
+
+        total_dropped = 0
+        if tombstone_idx is not None:
+            m = re.search(r"(\d+) earlier", str(convo[tombstone_idx].get("content", "")))
+            if m:
+                total_dropped = int(m.group(1))
+
+        # Estimate-guided pass: drop exchanges until the estimate fits
+        # (reserve ~24 tokens for the tombstone note itself).
+        estimated = exact_used
+        while estimated > budget:
+            freed = drop_oldest_exchange()
+            if not freed:
+                break
+            total_dropped += 1
+            estimated -= freed
+            if total_dropped == 1 and tombstone_idx is None:
+                estimated += 24
+
+        if total_dropped:
+            set_tombstone(total_dropped)
+
+        # Exact correction passes (estimates ignore template overhead).
+        exact_used = self._count_messages_tokens(convo)["used"]
+        while exact_used > budget:
+            freed = drop_oldest_exchange()
+            if not freed:
+                break
+            total_dropped += 1
+            set_tombstone(total_dropped)
+            exact_used = self._count_messages_tokens(convo)["used"]
+
+        self._last_trim_token_count = exact_used
+        if exact_used >= self.ctx_size or (
+            self.ctx_policy == "error" and exact_used > budget
         ):
             raise ContextOverflowError(
-                f"Prompt uses {final_info['used']} tokens, exceeding context window of "
+                f"Prompt uses {exact_used} tokens, exceeding context window of "
                 f"{self.ctx_size} tokens"
             )

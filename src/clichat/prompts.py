@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,6 +14,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 PROMPT_DIR = Path.home() / ".local" / "share" / "clichat" / "prompts"
 PROMPT_EXTENSIONS = {".md", ".markdown", ".txt", ".yaml", ".yml", ".json"}
+MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 
 _LINE_RANGE_RE = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
 _INLINE_AT_RE = re.compile(r'(^|\s)@(?:"([^"]+)"|\'([^\']+)\'|([^\s]+))')
@@ -299,6 +301,57 @@ def parse_prompt_card(file_path: Path) -> Dict[str, Any]:
     }
 
 
+def _resolve_attachment_path(raw: str, base_dir: Optional[Path]) -> Path:
+    """Expand ``~`` and resolve relative paths against ``base_dir`` when supplied."""
+    path = Path(raw).expanduser()
+    if not path.is_absolute() and base_dir is not None:
+        return base_dir / path
+    return path
+
+
+def read_bounded_text_file(
+    path: Path,
+    *,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+    label: Optional[str] = None,
+) -> str:
+    """Safely read a regular UTF-8 text file with size, FIFO/device, and binary guards."""
+    disp = label or str(path)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Attachment path is not a regular file: {disp}")
+        if st.st_size > max_bytes:
+            limit_mib = max(1, max_bytes // (1024 * 1024))
+            raise ValueError(f"Attachment exceeds {limit_mib} MiB size limit: {disp}")
+
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                limit_mib = max(1, max_bytes // (1024 * 1024))
+                raise ValueError(f"Attachment exceeds {limit_mib} MiB size limit: {disp}")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+    raw_bytes = b"".join(chunks)
+    if b"\x00" in raw_bytes:
+        raise ValueError(f"Attachment appears to be a binary file: {disp}")
+    return raw_bytes.decode("utf-8")
+
+
 def parse_file_reference(
     spec: str, *, base_dir: Optional[Path] = None
 ) -> Tuple[Path, Optional[int], Optional[int]]:
@@ -306,28 +359,15 @@ def parse_file_reference(
 
     If ``base_dir`` is provided, relative paths are resolved against it instead of CWD.
     """
-    import stat
-
     cleaned = spec.strip()
     if not cleaned:
         raise ValueError("Attachment path cannot be empty")
 
-    # Reject NUL bytes
     if "\x00" in cleaned:
         raise ValueError("Attachment path contains null byte")
 
-    # Resolve relative to base_dir if provided
-    if base_dir is not None:
-        candidate = (base_dir / cleaned).expanduser()
-    else:
-        candidate = Path(cleaned).expanduser()
-
+    candidate = _resolve_attachment_path(cleaned, base_dir)
     if candidate.exists():
-        if not stat.S_ISREG(candidate.stat().st_mode):
-            raise PermissionError(f"Attachment path is not a regular file: {spec}")
-        # Check size limit (4 MiB)
-        if candidate.stat().st_size > 4 * 1024 * 1024:
-            raise ValueError(f"Attachment exceeds 4 MiB size limit: {spec}")
         return candidate, None, None
 
     range_match = _LINE_RANGE_RE.match(cleaned)
@@ -337,14 +377,7 @@ def parse_file_reference(
         end_line = int(range_match.group(3)) if range_match.group(3) else start_line
         if start_line <= 0 or end_line < start_line:
             raise ValueError(f"Invalid line range in '{spec}'")
-        if base_dir is not None:
-            path_obj = (base_dir / path_part).expanduser()
-        else:
-            path_obj = Path(path_part).expanduser()
-        if not stat.S_ISREG(path_obj.stat().st_mode):
-            raise PermissionError(f"Attachment path is not a regular file: {spec}")
-        if path_obj.stat().st_size > 4 * 1024 * 1024:
-            raise ValueError(f"Attachment exceeds 4 MiB size limit: {spec}")
+        path_obj = _resolve_attachment_path(path_part, base_dir)
         return path_obj, start_line, end_line
 
     return candidate, None, None
@@ -355,10 +388,11 @@ def read_attachment(
 ) -> Dict[str, Any]:
     """Read a local file or line-range snippet for injection into a chat message."""
     file_path, start_line, end_line = parse_file_reference(spec, base_dir=base_dir)
-    if not file_path.exists():
-        raise FileNotFoundError(f"Attached file not found: {spec}")
+    try:
+        text = read_bounded_text_file(file_path, label=spec)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Attached file not found: {spec}") from exc
 
-    text = file_path.read_text(encoding="utf-8")
     all_lines = text.splitlines()
     if start_line is not None and end_line is not None:
         selected = all_lines[start_line - 1 : end_line]
@@ -402,8 +436,11 @@ def _resolve_inline_token(
             path_obj, _, _ = parse_file_reference(cand, base_dir=base_dir)
         except ValueError:
             continue
-        if path_obj.is_file():
-            return read_attachment(cand, base_dir=base_dir)
+        if path_obj.exists():
+            if path_obj.is_file():
+                return read_attachment(cand, base_dir=base_dir)
+            if _looks_like_explicit_path(raw_token):
+                raise PermissionError(f"Attachment path is not a regular file: {raw_token}")
 
     if _looks_like_explicit_path(raw_token):
         raise FileNotFoundError(f"Attached file not found: {raw_token}")

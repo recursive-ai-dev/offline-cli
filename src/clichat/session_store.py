@@ -17,7 +17,6 @@ from .runtime_settings import (
     _resolve_flash_attn,
 )
 
-
 _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -48,6 +47,63 @@ def _normalize_tags(tags: Iterable[str]) -> List[str]:
     return result
 
 
+def _normalize_persisted_message(item: Any) -> Dict[str, Any]:
+    """Validate/normalize one persisted message, preserving tool fields.
+
+    Keeps only ``role``/``content`` plus well-formed ``tool_calls`` (assistant)
+    and ``tool_call_id``/``name`` (tool) so persisted tool transcripts survive
+    save/load intact; private ``_clichat_*`` keys from untrusted files are
+    dropped. ``content=None`` (native tool-call assistants) becomes ``""``.
+    """
+    if not isinstance(item, dict) or "role" not in item:
+        raise ValueError("Invalid message entry in session file")
+    if "content" not in item and "tool_calls" not in item:
+        raise ValueError("Invalid message entry in session file")
+    role = str(item["role"])
+    content = item.get("content")
+    msg: Dict[str, Any] = {
+        "role": role,
+        "content": "" if content is None else str(content),
+    }
+
+    raw_calls = item.get("tool_calls")
+    if isinstance(raw_calls, list):
+        calls: List[Dict[str, Any]] = []
+        for i, tc in enumerate(raw_calls):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or tc.get("name") or "").strip()
+            if not name:
+                continue
+            args = fn.get("arguments", tc.get("arguments"))
+            if isinstance(args, str):
+                args_str = args or "{}"
+            elif isinstance(args, dict):
+                try:
+                    args_str = json.dumps(args)
+                except (TypeError, ValueError):
+                    continue
+            elif args is None:
+                args_str = "{}"
+            else:
+                continue
+            calls.append({
+                "id": str(tc.get("id") or f"call_{i + 1}"),
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            })
+        if calls:
+            msg["tool_calls"] = calls
+
+    if role == "tool":
+        if isinstance(item.get("tool_call_id"), str) and item["tool_call_id"]:
+            msg["tool_call_id"] = item["tool_call_id"]
+        if isinstance(item.get("name"), str) and item["name"]:
+            msg["name"] = item["name"]
+    return msg
+
+
 def _is_valid_session_json(raw_text: str) -> bool:
     """Return True if raw_text is valid JSON representing a session dict with messages."""
     try:
@@ -62,7 +118,7 @@ def _reconcile_messages_and_system(
     raw_system: Optional[str],
 ) -> Tuple[List[dict], Optional[str]]:
     """Keep leading system message and system_prompt strictly synchronized without silent loss."""
-    messages = [{"role": str(m["role"]), "content": str(m["content"])} for m in raw_messages]
+    messages = [_normalize_persisted_message(m) for m in raw_messages]
     clean_sys = raw_system.strip() if isinstance(raw_system, str) and raw_system.strip() else None
 
     if messages and messages[0].get("role") == "system":
@@ -105,7 +161,9 @@ def inspect_session_file(path: Path) -> Optional[Dict[str, Any]]:
     messages = [
         m
         for m in data["messages"]
-        if isinstance(m, dict) and "role" in m and "content" in m
+        if isinstance(m, dict)
+        and "role" in m
+        and ("content" in m or "tool_calls" in m)
     ]
     non_system = [m for m in messages if m.get("role") != "system"]
     preview_src = ""
@@ -558,9 +616,7 @@ class SessionStoreMixin:
 
         validated_messages: List[dict] = []
         for item in data["messages"]:
-            if not isinstance(item, dict) or "role" not in item or "content" not in item:
-                raise ValueError("Invalid message entry in session file")
-            validated_messages.append({"role": str(item["role"]), "content": str(item["content"])})
+            validated_messages.append(_normalize_persisted_message(item))
 
         now = _utc_now_iso()
         parsed_created_at = (
@@ -588,9 +644,12 @@ class SessionStoreMixin:
                     raise ValueError(f"Invalid messages list in branch '{b_name}'")
                 b_msgs = []
                 for m in b_msgs_raw:
-                    if not isinstance(m, dict) or "role" not in m or "content" not in m:
-                        raise ValueError(f"Invalid message entry in branch '{b_name}'")
-                    b_msgs.append({"role": str(m["role"]), "content": str(m["content"])})
+                    try:
+                        b_msgs.append(_normalize_persisted_message(m))
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Invalid message entry in branch '{b_name}'"
+                        ) from exc
                 b_sys = b_val.get("system_prompt")
                 b_char = b_val.get("char_prompt")
                 b_parent = b_val.get("parent")

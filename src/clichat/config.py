@@ -15,7 +15,6 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
 
 from .runtime_settings import _normalize_numa as _normalize_numa_config
 
-
 CONFIG_PATH = Path.home() / ".config" / "clichat" / "config.toml"
 
 BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {

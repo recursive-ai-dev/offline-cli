@@ -1,7 +1,7 @@
 """Tests for multi-format parsers, coding-agent tools, loader diagnostics, and Textual TUI."""
 
-from pathlib import Path
 import asyncio
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -275,7 +275,8 @@ def test_run_agent_turn_autonomous_multi_round_and_empty_nudge(tmp_path: Path):
     ]
 
     class FakeLLM:
-        metadata = {}
+        def __init__(self) -> None:
+            self.metadata = {}
 
         def tokenize(self, b, add_bos=False):
             return list(range(max(1, len(b) // 4)))
@@ -294,12 +295,19 @@ def test_run_agent_turn_autonomous_multi_round_and_empty_nudge(tmp_path: Path):
     assert approvals == ["calc", "calc"]
     assert res["content"] == "Final result is 12."
     assert res["rounds"] == 4
-    assert len(session.messages) == 3
+    # Persisted transcript: system + user + 2 tool exchanges + final reply;
+    # the empty-response nudge scaffolding is not retained.
+    assert [m["role"] for m in session.messages] == [
+        "system", "user", "assistant", "tool", "assistant", "tool", "assistant",
+    ]
+    assert session.messages[-1]["content"] == "Final result is 12."
+    assert len(res["transcript"]) == 4
 
 
 def test_run_agent_turn_max_rounds_finalizes_instead_of_rolling_back(tmp_path: Path):
     class FakeLLM:
-        metadata = {}
+        def __init__(self) -> None:
+            self.metadata = {}
 
         def tokenize(self, b, add_bos=False):
             return list(range(max(1, len(b) // 4)))
@@ -321,7 +329,11 @@ def test_run_agent_turn_max_rounds_finalizes_instead_of_rolling_back(tmp_path: P
     )
     assert res["rounds"] == 2
     assert res["content"] == "Summarized progress after max rounds."
-    assert len(session.messages) == 3
+    # Persisted transcript: system + user + 2 tool exchanges + final summary.
+    assert [m["role"] for m in session.messages] == [
+        "system", "user", "assistant", "tool", "assistant", "tool", "assistant",
+    ]
+    assert session.messages[-1]["content"] == "Summarized progress after max rounds."
 
 
 # C1 Critical Security Tests
@@ -379,7 +391,7 @@ def test_run_command_blocks_blocked_executables(tmp_path: Path):
         "find . -exec rm {} \\;",
         "git -c core.editor=vim",
     ]:
-        with pytest.raises(PermissionError, match="blocked|not permitted|Executable.*blocked"):
+        with pytest.raises(PermissionError, match=r"blocked|not permitted|Executable.*blocked"):
             execute_agent_tool("run_command", {"command": blocked}, root=tmp_path)
 
 
@@ -393,7 +405,7 @@ def test_run_command_blocks_inline_eval_flags(tmp_path: Path):
         "node --eval 'console.log(1)'",
         "perl -E 'say 1'",
     ]:
-        with pytest.raises(PermissionError, match="Inline code evaluation flag|blocked"):
+        with pytest.raises(PermissionError, match=r"Inline code evaluation flag|blocked"):
             execute_agent_tool("run_command", {"command": bad_cmd}, root=tmp_path)
 
 
@@ -407,16 +419,17 @@ def test_run_command_blocks_path_traversal(tmp_path: Path):
         "ls /etc",
         "cat ~/../outside.txt",
     ]:
-        with pytest.raises(PermissionError, match="escapes|outside|traverses|outside workspace"):
+        with pytest.raises(PermissionError, match=r"escapes|outside|traverses|outside workspace"):
             execute_agent_tool("run_command", {"command": bad_cmd}, root=tmp_path)
 
 
 def test_tui_auto_approve_gates_run_command(tmp_path: Path):
     """Test that TUI auto_approve=True still requires explicit approval for run_command."""
-    from clichat.tui import ClichatTUI
-    from clichat.models import ModelManager
-    from clichat.agent_tools import tool_requires_explicit_approval
     from unittest.mock import MagicMock
+
+    from clichat.agent_tools import tool_requires_explicit_approval
+    from clichat.models import ModelManager
+    from clichat.tui import ClichatTUI
 
     # Verify tool_requires_explicit_approval returns True for run_command
     assert tool_requires_explicit_approval("run_command") is True
@@ -455,12 +468,12 @@ def test_tui_auto_approve_gates_run_command(tmp_path: Path):
 def test_agent_runner_strict_approval_semantics(tmp_path: Path):
     """Test that agent_runner requires approval_fn(...) is True (not just truthy)."""
     from clichat.agent_runner import run_agent_turn
-    from clichat.chat import ChatSession
-    from unittest.mock import MagicMock
 
     class FakeLLM:
-        metadata = {}
         chat_format = "chat_template.default"
+
+        def __init__(self) -> None:
+            self.metadata = {}
 
         def tokenize(self, b, add_bos=False):
             return list(range(max(1, len(b) // 4)))
@@ -477,7 +490,7 @@ def test_agent_runner_strict_approval_semantics(tmp_path: Path):
 
     # Test 1: approval_fn returning truthy string "yes" should NOT approve (must be True)
     results = []
-    res = run_agent_turn(
+    run_agent_turn(
         session,
         "calc",
         workspace_root=tmp_path,
@@ -489,7 +502,7 @@ def test_agent_runner_strict_approval_semantics(tmp_path: Path):
 
     # Test 2: approval_fn returning 1 should NOT approve
     results = []
-    res = run_agent_turn(
+    run_agent_turn(
         session,
         "calc",
         workspace_root=tmp_path,
@@ -500,7 +513,7 @@ def test_agent_runner_strict_approval_semantics(tmp_path: Path):
 
     # Test 3: approval_fn raising exception should NOT approve
     results = []
-    res = run_agent_turn(
+    run_agent_turn(
         session,
         "calc",
         workspace_root=tmp_path,
@@ -511,7 +524,7 @@ def test_agent_runner_strict_approval_semantics(tmp_path: Path):
 
     # Test 4: approval_fn returning True SHOULD approve
     results = []
-    res = run_agent_turn(
+    run_agent_turn(
         session,
         "calc",
         workspace_root=tmp_path,
@@ -519,3 +532,99 @@ def test_agent_runner_strict_approval_semantics(tmp_path: Path):
         on_tool_end=lambda n, ok, out: results.append((n, ok, out)),
     )
     assert results[0][1] is True
+
+
+def test_tui_compact_worker_clears_busy_and_handles_none(tmp_path: Path):
+    """Regression: TUI /compact runs on a real worker and always clears _busy."""
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fake_gguf = model_dir / "fake[q4].gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 32)
+
+    fake_session = MagicMock()
+    fake_session.ctx_size = 4096
+    fake_session.kv_type = "f16"
+    fake_session.last_stats = {"tokens_per_sec": 18.0}
+    fake_session.count_tokens.return_value = {"used": 200, "ctx_size": 4096}
+    fake_session.messages = []
+    fake_session.compact_history.side_effect = [
+        {"tokens_before": 1200, "tokens_after": 350},
+        None,
+    ]
+
+    app = ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+        initial_model=fake_gguf,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.session is fake_session
+            assert app._loading_model is False
+
+            # First /compact succeeds and clears _busy
+            app._handle_slash_command("/compact")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app._busy is False
+            assert app._cancel_event is None
+
+            # Second /compact returns None (short history) and still clears _busy
+            app._handle_slash_command("/compact")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app._busy is False
+            assert app._cancel_event is None
+            assert fake_session.compact_history.call_count == 2
+
+            # /help renders shortcuts alongside commands
+            app._handle_slash_command("/help")
+            await pilot.pause()
+
+    asyncio.run(_run())
+
+
+def test_tui_unmount_defers_close_when_session_locked(tmp_path: Path):
+    """Regression: on_unmount must never block UI thread when a worker holds _session_lock."""
+    import threading
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fake_session = MagicMock()
+
+    app = ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+    )
+    app.session = fake_session
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _worker() -> None:
+        with app._session_lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+            app._close_session_if_unmounting()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    assert lock_acquired.wait(timeout=5.0)
+
+    # Calling on_unmount from another thread returns immediately without closing mid-decode
+    app.on_unmount()
+    assert app._unmounting is True
+    fake_session.close.assert_not_called()
+
+    # Once the worker finishes and unwinds, it closes the session safely
+    release_lock.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+    fake_session.close.assert_called_once()
+    assert app.session is None
+

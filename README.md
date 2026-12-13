@@ -11,7 +11,7 @@ Local LLM chat CLI — runs GGUF models from `~/Downloads` purely on CPU, no net
 - **Context window protection** — Pre-flight token counting with `error`, `trim`, or `compact` overflow policies and local `/compact` summarization
 - **CPU & KV cache tuning** — `--threads-batch`, `--batch-size`, `--ubatch-size`, `--kv-type` (`f16`, `q8_0`, `q4_0`), `--mlock`, `--flash-attn`, and `--numa`
 - **Persistent config & presets** — `~/.config/clichat/config.toml` defaults + built-in (`precise`, `balanced`, `creative`, `coding`) and custom presets
-- **Interactive REPL** — Tab completion, bracketed paste & `Alt+Enter` multi-line editing, optional live Markdown streaming, message editing (`/edit`), conversation forks (`/fork`, `/switch`), session tags & search (`/load`), prompt/character cards (`@name`), inline `@file` / `/attach` injection, offline RAG (`/index`, `/rag`), and approval-gated local tools (`/tools`)
+- **Interactive REPL** — Tab completion, bracketed paste & `Alt+Enter` multi-line editing, optional live Markdown streaming, message editing (`/edit`), conversation forks (`/fork`, `/switch`), session tags & search (`/load`), prompt/character cards (`@name`), inline `@file` / `/attach` injection, offline RAG (`/index`, `/rag`), and approval-gated local tools (`/tools`) whose exchanges persist (bounded) into session history so later turns remember what the tools did
 - **Offline RAG, Benchmarking & Batch Eval** — Hybrid SQLite FTS5 + `llama.cpp` embedding indexes (`clichat index`), CPU sweeps (`clichat bench`), and reproducible `.jsonl`/`.csv` dataset runs (`clichat batch`)
 - **Offline image generation (`imagine` & auto-routing)** — When `clichat` picks up an image-gen GGUF (in `list`, `info`, `chat`, `ask`, or `imagine`), generates images locally on CPU with zero network calls (supports full checkpoints and standalone UNet/DiT GGUFs with local `--vae`/`--clip-l`/`--clip-g`/`--t5xxl`)
 - **Unix-composable `ask`** — Piped `stdin`, `--file` context, `--stop`, `--json`, `--grammar`, `--json-schema`, `--stats` on `stderr`
@@ -26,6 +26,17 @@ Or install with pipx for isolated environment:
 
 ```bash
 pipx install -e .
+```
+
+Or use the bundled updater script — creates/updates `.venv`, pulls the repo,
+optionally rebuilds `llama-cpp-python`/`stable-diffusion-cpp-python` from source
+with native CPU flags, installs clichat editable (+ dev extras), regenerates
+shell completions, and prints a health report:
+
+```bash
+./install.sh            # update everything (clichat only)
+./install.sh --check    # version/health report only, changes nothing
+./install.sh --help     # options: --wheels, --no-dev, --test, --with-system, …
 ```
 
 ## Usage
@@ -60,8 +71,10 @@ clichat info 1 --ctx 8192 --kv-type q8_0 --template
 ```bash
 clichat                             # Full-screen OpenCode-style TUI
 clichat tui 2 --ctx 8192            # Launch TUI with a specific model & context
-clichat code --auto-approve         # Alias with auto-accepted tool calls
+clichat code --auto-approve         # Alias with auto-accepted file tools (run_command still prompts)
 ```
+
+TUI shortcuts: `Ctrl+M` switch model, `Ctrl+B` sidebar, `Ctrl+A` auto-accept file tools, `Ctrl+T` thinking blocks, `Ctrl+C` stop/exit, `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline. TUI commands: `/help`, `/model`, `/auto`, `/think`, `/sidebar`, `/compact`, `/clear`, `/undo`, `/diff`, `/exit`.
 
 ### 4. Start classic inline REPL (`chat`)
 
@@ -73,7 +86,7 @@ clichat chat /path/to/model.gguf    # Use explicit path to a GGUF file
 clichat chat --markdown --preset coding --kv-type q8_0 --ctx 8192
 ```
 
-### 4. Single-shot Unix-composable prompts (`ask`)
+### 5. Single-shot Unix-composable prompts (`ask`)
 
 Model output is printed cleanly to `stdout`, while diagnostics and `--stats` go to `stderr`:
 
@@ -92,9 +105,9 @@ clichat ask --json-schema ./schema.json "Extract entities from: ..."
 clichat ask --grammar ./reply.gbnf --stop "\n" "Answer yes or no"
 ```
 
-### 5. Persistent Configuration & Presets
+### 6. Persistent Configuration & Presets
 
-Create and inspect `~/.config/clichat/config.toml` (override path via `CLICHAT_CONFIG`):
+Create and inspect `~/.config/clichat/config.toml` (override path via `CLICHAT_CONFIG`; unknown keys produce a startup warning):
 
 ```bash
 clichat config --init
@@ -105,6 +118,7 @@ Example `config.toml`:
 ```toml
 ctx_size = 8192
 ctx_policy = "trim"
+ctx_warn_pct = 85
 kv_type = "q8_0"
 preset = "balanced"
 markdown = true
@@ -135,6 +149,8 @@ CLI flags always override `config.toml` and presets.
 | `/fork <name>` | Fork the current conversation into a named branch |
 | `/branches` | List all branches stored in the active session |
 | `/switch <name>` | Switch to another branch in the active session |
+| `/branch-rename <old> <new>` | Rename a conversation branch |
+| `/branch-delete <name>` | Delete a non-active conversation branch |
 | `/clear` | Clear conversation history |
 | `/prompts` | List named prompt/character profiles in `~/.local/share/clichat/prompts` |
 | `/system [@name\|prompt\|clear]` | Set, load `@profile`, view, or clear top-level system prompt |
@@ -151,16 +167,18 @@ CLI flags always override `config.toml` and presets.
 | `/tokens`, `/usage` | Show token usage vs context window |
 | `/params` | Show current sampling and session parameters |
 | `/preset [name]` | List or apply sampling presets (`precise`, `balanced`, `creative`, `coding`, custom) |
-| `/set <param> <value>` | Set `temp`, `top_p`, `top_k`, `min_p`, `rp`, `max_tokens`, `seed`, `threads`, `threads_batch`, `kv_type`, `ctx_policy`, `markdown`, or `chat_format` |
+| `/set <param> <value>` | Set `temp`, `top_p`, `top_k`, `min_p`, `rp`, `max_tokens`, `seed`, `threads`, `threads_batch`, `batch_size`, `ubatch_size`, `kv_type`, `mlock`, `numa`, `ctx_policy`, `ctx_warn_pct`, `markdown`, `speed`, or `chat_format` |
 | `/markdown [on\|off]`, `/md` | Toggle Rich live Markdown rendering |
 | `/speed [on\|off]`, `/stats` | Toggle or display generation speed (`tok/s`, TTFT) |
 | `/tag [tags...\|rm\|clear]` | View or update session tags |
+| `/pin` | Pin or unpin the active session (pinned sessions sort first in `/load`) |
 | `/save <name\|path>` | Save session JSON (including branches/metadata) or export `.md` |
 | `/load [name\|search <q>\|tag:<t>]` | List with previews, search/filter, or restore saved sessions |
+| `/recover [discard]` | Restore or discard the crash-recovery checkpoint |
 
 Main prompt shortcuts: `Tab` completes commands, `/set` keys, presets, models, branches, `@profiles`, sessions, and file paths; `Alt+Enter`, trailing `\`, unclosed ```` ``` ```` fences, and bracketed paste allow direct multi-line input.
 
-### 6. Prompt & Character Cards and Inline Attachments
+### 7. Prompt & Character Cards and Inline Attachments
 
 Place reusable `.md`, `.txt`, `.yaml`, or `.json` (including V1/V2 character cards) profiles in `~/.local/share/clichat/prompts/` (or `$CLICHAT_PROMPT_DIR`), then load them with `--system @name`, `--char @name`, `/system @name`, or `/char @name`. Card sampling settings apply automatically unless overridden by CLI flags.
 
@@ -168,7 +186,7 @@ During chat, pull local files or line slices directly into your turn:
 - Inline: `Review @src/app.py:10-40 for race conditions`
 - Queued: `/attach logs/error.log:1-80` then send your prompt
 
-### 7. Offline Local RAG, Sandboxed Tools, Benchmarking & Batch Eval
+### 8. Offline Local RAG, Sandboxed Tools, Benchmarking & Batch Eval
 
 ```bash
 # Build a local hybrid index (SQLite FTS5 + llama.cpp embedding=True)
@@ -186,7 +204,7 @@ clichat bench 1 --ctx 2048,4096 --threads 4,8 --json-out bench.json
 clichat batch eval.jsonl -m model-q4.gguf -m model-q8.gguf --seed 42 -o out.jsonl
 ```
 
-### 8. Offline Image Generation (Image-Gen GGUFs)
+### 9. Offline Image Generation (Image-Gen GGUFs)
 
 When `clichat` discovers an image-generation GGUF (such as SD 1.x/2.x, SDXL, SD3, or FLUX GGUFs), `clichat list` and `clichat info` classify it automatically, and `imagine`, `chat`, and `ask` run it locally on CPU via `stable-diffusion.cpp` with zero networking:
 

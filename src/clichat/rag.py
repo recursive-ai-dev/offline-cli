@@ -368,7 +368,7 @@ def _cosine_dot(vec_a: List[float], vec_b: array.array) -> float:
     """Compute dot product between two normalized vectors."""
     if len(vec_a) != len(vec_b):
         return 0.0
-    return sum(a * b for a, b in zip(vec_a, vec_b))
+    return sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
 
 
 def _open_embed_llama(model_path: str, *, batch_size: int = 512) -> Any:
@@ -740,7 +740,7 @@ def query_index(
                                 else:
                                     # heap[0] is smallest sim (since min-heap on sim)
                                     if sim > heap[0][0]:
-                                        old_sim, old_neg_cid = heapq.heapreplace(heap, (sim, -cid))
+                                        _old_sim, old_neg_cid = heapq.heapreplace(heap, (sim, -cid))
                                         # Remove old vec_sim entry
                                         old_cid = -old_neg_cid
                                         vec_sims.pop(old_cid, None)

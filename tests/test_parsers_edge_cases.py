@@ -3,7 +3,6 @@
 from clichat.parsers import (
     StreamingReasoningParser,
     _coerce_param_value,
-    _parse_gemma4_args,
     _strip_leading_open_think,
     parse_all_tool_calls,
 )

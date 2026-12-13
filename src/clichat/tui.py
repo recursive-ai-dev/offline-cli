@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
 from rich.markup import escape
 from rich.text import Text
@@ -116,7 +115,7 @@ class PromptTextArea(TextArea):
 class ModelSelectModal(ModalScreen[Optional[Path]]):
     """Modal picker for selecting a local GGUF model."""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[List[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
     ]
 
@@ -177,7 +176,7 @@ class ModelSelectModal(ModalScreen[Optional[Path]]):
                     badge = " [audio]"
                 active = " (active)" if self.active_path and m.resolve() == self.active_path.resolve() else ""
                 label = f"{idx}. {self.manager.display_name(m)} ({size_gb:.1f} GB){badge}{active}"
-                items.append(ListItem(Label(label)))
+                items.append(ListItem(Label(Text(label))))
             yield ListView(*items, id="model-modal-list")
             yield Label("Enter: load model   Esc: cancel", id="model-modal-hint")
 
@@ -284,6 +283,7 @@ class AssistantTurnCard(Vertical):
         self._show_thinking = show_thinking
         self._thinking_buf: List[str] = []
         self._content_buf: List[str] = []
+        self._header_widget: Optional[Static] = None
         self._think_collapsible: Optional[Collapsible] = None
         self._think_text: Optional[Static] = None
         self._md_widget: Optional[Markdown] = None
@@ -296,7 +296,8 @@ class AssistantTurnCard(Vertical):
         self._drain_task: Optional[asyncio.Task] = None
 
     def compose(self) -> ComposeResult:
-        yield Static(f"Assistant · {self._model_label}", classes="turn-header")
+        self._header_widget = Static(Text(f"Assistant · {self._model_label}"), classes="turn-header")
+        yield self._header_widget
         self._think_text = Static(Text(""))
         self._think_collapsible = Collapsible(
             self._think_text,
@@ -339,11 +340,10 @@ class AssistantTurnCard(Vertical):
                     chunk = "".join(self._pending_md_chunks)
                     self._pending_md_chunks.clear()
                     if self._md_stream is not None and self.is_mounted:
-                        await self._md_stream.write(chunk)
-                        # Scroll only if transcript was already near bottom
                         transcript = self.app.query_one("#transcript", VerticalScroll)
-                        # Check if user is scrolled to bottom (scroll_y near max)
-                        if transcript.scroll_y >= transcript.max_scroll_y - 5:
+                        was_near_bottom = transcript.scroll_y >= transcript.max_scroll_y - 5
+                        await self._md_stream.write(chunk)
+                        if was_near_bottom:
                             transcript.scroll_end(animate=False)
 
                 if self._stream_closing:
@@ -373,6 +373,9 @@ class AssistantTurnCard(Vertical):
 
     def finalize(self, *, cancelled: bool = False, stats: Optional[Dict[str, Any]] = None) -> None:
         elapsed = time.perf_counter() - self._t_start
+        if self._header_widget is not None and stats and stats.get("tokens_per_sec"):
+            tps = float(stats["tokens_per_sec"])
+            self._header_widget.update(Text(f"Assistant · {self._model_label} · {tps:.1f} tok/s"))
         if self._think_collapsible is not None and self._thinking_buf:
             self._think_collapsible.title = f"Thought ({elapsed:.1f}s)"
             self._think_collapsible.display = self._show_thinking
@@ -490,7 +493,7 @@ class ClichatTUI(App[None]):
     }
     """
 
-    BINDINGS = [
+    BINDINGS: ClassVar[List[Binding]] = [
         Binding("ctrl+m", "choose_model", "Models", show=True),
         Binding("ctrl+b", "toggle_sidebar", "Sidebar", show=True),
         Binding("ctrl+a", "toggle_auto", "Auto-accept", show=True),
@@ -557,7 +560,7 @@ class ClichatTUI(App[None]):
                 yield Static("0 / 0 tokens", id="side-ctx-label", classes="side-val")
                 yield ProgressBar(total=100, show_eta=False, show_percentage=False, id="ctx-bar")
                 yield Static("WORKSPACE", classes="side-title")
-                yield Static(str(self.workspace_root), id="side-cwd", classes="side-val")
+                yield Static(Text(str(self.workspace_root)), id="side-cwd", classes="side-val")
                 yield Static("AGENT", classes="side-title")
                 yield Static("", id="side-agent", classes="side-val")
                 yield Static("MODIFIED FILES", classes="side-title")
@@ -604,24 +607,40 @@ class ClichatTUI(App[None]):
             # App is shutting down; ignore
             pass
 
+    def _is_transcript_near_bottom(self) -> bool:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        return transcript.scroll_y >= transcript.max_scroll_y - 5
+
+    def _close_session_if_unmounting(self) -> None:
+        """Close the active session while holding _session_lock if teardown started."""
+        if self._unmounting and self.session is not None:
+            try:
+                self.session.close()
+            finally:
+                self.session = None
+
     def on_unmount(self) -> None:
-        # Signal shutdown state first
+        # Signal shutdown state first so any active worker unwinds promptly
         with self._state_lock:
             self._unmounting = True
-            # Wake up any waiting approval or cancel events
             if self._cancel_event is not None:
                 self._cancel_event.set()
             if self._pending_approval_event is not None:
                 self._pending_approval_result = False
                 self._pending_approval_event.set()
 
-        # Close session safely under lock
-        with self._session_lock:
-            if self.session is not None:
-                try:
-                    self.session.close()
-                finally:
-                    self.session = None
+        # Close session non-blockingly so UI teardown never deadlocks with a worker
+        # blocked in call_from_thread(); if a worker holds _session_lock, its
+        # finally block closes the session via _close_session_if_unmounting().
+        if self._session_lock.acquire(blocking=False):
+            try:
+                if self.session is not None:
+                    try:
+                        self.session.close()
+                    finally:
+                        self.session = None
+            finally:
+                self._session_lock.release()
 
     def _post_system_note(self, text: str) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -638,7 +657,7 @@ class ClichatTUI(App[None]):
             tps = self.session.last_stats.get("tokens_per_sec", 0.0)
             speed_part = f" · {tps:.1f} tok/s"
         self.query_one("#header-bar", Static).update(
-            f"clichat · {self.workspace_root.name}{branch_part} · {model_name}{speed_part}"
+            Text(f"clichat · {self.workspace_root.name}{branch_part} · {model_name}{speed_part}")
         )
         self._refresh_sidebar()
 
@@ -650,34 +669,47 @@ class ClichatTUI(App[None]):
             if self.session.last_stats:
                 tps_line = f"\nSpeed: {self.session.last_stats.get('tokens_per_sec', 0.0):.1f} tok/s"
             self.query_one("#side-model", Static).update(
-                f"{self.active_model_path.name}\n{arch} · {quant} · KV {self.session.kv_type}{tps_line}"
+                Text(
+                    f"{self.active_model_path.name}\n{arch} · {quant} · KV {self.session.kv_type}{tps_line}"
+                )
             )
-            try:
-                tok_info = self.session.count_tokens()
-                used = tok_info.get("used", 0)
-                total = tok_info.get("ctx_size", self.session.ctx_size) or 1
-                pct = min(100, int((used / total) * 100))
-                self.query_one("#side-ctx-label", Static).update(f"{used:,} / {total:,} ({pct}%)")
-                bar = self.query_one("#ctx-bar", ProgressBar)
-                bar.total = total
-                bar.progress = min(used, total)
-            except Exception:
-                pass
+            if self._session_lock.acquire(blocking=False):
+                try:
+                    if self.session is not None:
+                        tok_info = self.session.count_tokens()
+                        used = tok_info.get("used", 0)
+                        total = tok_info.get("ctx_size", self.session.ctx_size) or 1
+                        pct = min(100, int((used / total) * 100))
+                        self.query_one("#side-ctx-label", Static).update(
+                            f"{used:,} / {total:,} ({pct}%)"
+                        )
+                        bar = self.query_one("#ctx-bar", ProgressBar)
+                        bar.total = total
+                        bar.progress = min(used, total)
+                except Exception:
+                    pass
+                finally:
+                    self._session_lock.release()
         else:
             self.query_one("#side-model", Static).update("No model loaded\nPress Ctrl+M")
+
+        with self._state_lock:
+            undo_snapshot = list(self.undo_stack)
 
         auto_txt = "ON" if self.auto_approve else "OFF"
         think_txt = "ON" if self.show_thinking else "OFF"
         self.query_one("#side-agent", Static).update(
-            f"Auto-accept: {auto_txt}\nThinking: {think_txt}\nUndoable edits: {len(self.undo_stack)}"
+            f"Auto-accept: {auto_txt}\nThinking: {think_txt}\nUndoable edits: {len(undo_snapshot)}"
         )
 
-        if self.undo_stack:
+        if undo_snapshot:
             seen: List[str] = []
-            for rec in self.undo_stack:
+            for rec in undo_snapshot:
                 if rec.rel_path not in seen:
                     seen.append(rec.rel_path)
-            self.query_one("#side-files", Static).update("\n".join(f"• {p}" for p in seen[-10:]))
+            self.query_one("#side-files", Static).update(
+                Text("\n".join(f"• {p}" for p in seen[-10:]))
+            )
         else:
             self.query_one("#side-files", Static).update("None yet")
 
@@ -690,56 +722,55 @@ class ClichatTUI(App[None]):
 
         new_session = None
         info = None
+        loaded = False
         try:
-            self._safe_call_from_thread(self._post_system_note, f"Loading {model_path.name}...")
-            new_session = self.session_factory(model_path)
-            new_session.set_system_prompt(build_agent_system_prompt(self.workspace_root))
-            info = extract_model_info(
-                getattr(new_session, "llm", None),
-                model_path,
-                target_ctx=getattr(new_session, "ctx_size", 4096),
-                kv_type=getattr(new_session, "kv_type", "f16"),
-            )
-        except Exception as exc:
-            self._safe_call_from_thread(
-                self._post_system_note,
-                f"Failed to load {model_path.name}: {exc}",
-            )
-            if new_session is not None:
-                new_session.close()
+            try:
+                self._safe_call_from_thread(self._post_system_note, f"Loading {model_path.name}...")
+                new_session = self.session_factory(model_path)
+                new_session.set_system_prompt(build_agent_system_prompt(self.workspace_root))
+                info = extract_model_info(
+                    getattr(new_session, "llm", None),
+                    model_path,
+                    target_ctx=getattr(new_session, "ctx_size", 4096),
+                    kv_type=getattr(new_session, "kv_type", "f16"),
+                )
+            except Exception as exc:
+                self._safe_call_from_thread(
+                    self._post_system_note,
+                    f"Failed to load {model_path.name}: {exc}",
+                )
+                if new_session is not None:
+                    new_session.close()
+                return
+
+            with self._session_lock:
+                if self._unmounting:
+                    if new_session is not None:
+                        new_session.close()
+                    return
+
+                old = self.session
+                if old is not None:
+                    try:
+                        # Preserve conversation history when hot-swapping models
+                        new_session.messages = [
+                            m for m in old.messages if m.get("role") != "system"
+                        ]
+                        new_session._ensure_system_message()
+                    except Exception:
+                        pass
+                    old.close()
+
+                self.session = new_session
+                self.active_model_path = model_path
+                self.active_model_info = info
+                loaded = True
         finally:
             with self._state_lock:
                 self._loading_model = False
 
-        if info is None:
-            return  # Failed to load
-
-        if self._unmounting:
-            if new_session is not None:
-                new_session.close()
-            return
-
-        old = self.session
-        if old is not None:
-            try:
-                # Preserve conversation history when hot-swapping models
-                new_session.messages = [
-                    m for m in old.messages if m.get("role") != "system"
-                ]
-                new_session._ensure_system_message()
-            except Exception:
-                pass
-            old.close()
-
-        with self._session_lock:
-            if self._unmounting:
-                new_session.close()
-                return
-            self.session = new_session
-            self.active_model_path = model_path
-            self.active_model_info = info
-
-        self._safe_call_from_thread(self._on_model_loaded, model_path)
+        if loaded:
+            self._safe_call_from_thread(self._on_model_loaded, model_path)
 
     def _on_model_loaded(self, model_path: Path) -> None:
         self._post_system_note(f"Ready: {model_path.name} (ctx={self.session.ctx_size if self.session else '?'})")
@@ -783,14 +814,17 @@ class ClichatTUI(App[None]):
         self._refresh_sidebar()
 
     def action_cancel_or_quit(self) -> None:
+        cancelled_active = False
         with self._state_lock:
             if self._busy and self._cancel_event is not None:
                 self._cancel_event.set()
                 if self._pending_approval_event is not None:
                     self._pending_approval_result = False
                     self._pending_approval_event.set()
-                self._post_system_note("Stopping generation...")
-                return
+                cancelled_active = True
+        if cancelled_active:
+            self._post_system_note("Stopping generation...")
+            return
         now = time.monotonic()
         if now - self._last_ctrl_c < 1.5:
             self.exit()
@@ -812,6 +846,9 @@ class ClichatTUI(App[None]):
         if raw.startswith("//"):
             raw = raw[1:]
 
+        if self._loading_model:
+            self._post_system_note("Model is still loading; please wait.")
+            return
         if self._busy:
             self._post_system_note("Agent is currently running; press Ctrl+C to stop it first.")
             return
@@ -838,9 +875,11 @@ class ClichatTUI(App[None]):
         transcript.mount(turn_card)
         transcript.scroll_end(animate=False)
 
-        self._busy = True
-        self._cancel_event = threading.Event()
-        self._run_turn_worker(expanded_text, turn_card, self._cancel_event)
+        cancel_ev = threading.Event()
+        with self._state_lock:
+            self._busy = True
+            self._cancel_event = cancel_ev
+        self._run_turn_worker(expanded_text, turn_card, cancel_ev)
 
     def _handle_slash_command(self, raw: str) -> None:
         parts = raw.split(maxsplit=1)
@@ -851,7 +890,22 @@ class ClichatTUI(App[None]):
             self.exit()
             return
         if cmd == "/help":
-            lines = ["Commands:"] + [f"  {c:<10} {desc}" for c, desc in SLASH_COMMANDS]
+            lines = (
+                ["Commands:"]
+                + [f"  {c:<10} {desc}" for c, desc in SLASH_COMMANDS]
+                + [
+                    "",
+                    "Shortcuts:",
+                    "  Enter              Send message",
+                    "  Shift/Alt+Enter    Insert newline (or Ctrl+J)",
+                    "  Up / Down          Browse prompt history",
+                    "  Ctrl+M             Switch model",
+                    "  Ctrl+B             Toggle info sidebar",
+                    "  Ctrl+A             Toggle auto-accept for file tools",
+                    "  Ctrl+T             Toggle thinking blocks",
+                    "  Ctrl+C             Stop generation (or press twice to exit)",
+                ]
+            )
             self._post_system_note("\n".join(lines))
             return
         if cmd == "/model":
@@ -893,24 +947,14 @@ class ClichatTUI(App[None]):
             if self._busy or self._loading_model:
                 self._post_system_note("Wait for current operation to finish.")
                 return
-            if self.session:
+            if self.session is None:
+                self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model.")
+                return
+            with self._state_lock:
                 self._busy = True
                 self._cancel_event = threading.Event()
-
-                @work(thread=True)
-                def _compact_worker() -> None:
-                    try:
-                        res = self.session.compact_history()
-                        if res is not None:
-                            msg = f"Compacted: {res.get('tokens_before')} -> {res.get('tokens_after')} tokens."
-                        else:
-                            msg = "Not enough conversation history to compact."
-                    except Exception as exc:
-                        msg = f"Compact failed: {exc}"
-                    self._safe_call_from_thread(self._post_system_note, msg)
-                    self._safe_call_from_thread(self._refresh_header_and_sidebar)
-
-                _compact_worker()
+            self._post_system_note("Compacting conversation history...")
+            self._run_compact_worker()
             return
         if cmd == "/undo":
             if self._busy or self._loading_model:
@@ -935,14 +979,45 @@ class ClichatTUI(App[None]):
         self._post_system_note(f"Unknown command: {cmd} (type /help)")
 
     @work(thread=True)
+    def _run_compact_worker(self) -> None:
+        msg = "Not enough conversation history to compact."
+        try:
+            with self._session_lock:
+                if self._unmounting or self.session is None:
+                    self._close_session_if_unmounting()
+                    return
+                try:
+                    res = self.session.compact_history()
+                    if res is not None:
+                        msg = (
+                            f"Compacted: {res.get('tokens_before')} -> "
+                            f"{res.get('tokens_after')} tokens."
+                        )
+                except Exception as exc:
+                    msg = f"Compact failed: {exc}"
+                finally:
+                    self._close_session_if_unmounting()
+        finally:
+            if self._unmounting:
+                with self._state_lock:
+                    self._busy = False
+                    self._cancel_event = None
+        self._safe_call_from_thread(self._on_compact_finished, msg)
+
+    def _on_compact_finished(self, msg: str) -> None:
+        with self._state_lock:
+            self._busy = False
+            self._cancel_event = None
+        self._post_system_note(msg)
+        self._refresh_header_and_sidebar()
+
+    @work(thread=True)
     def _run_turn_worker(
         self,
         prompt_text: str,
         turn_card: AssistantTurnCard,
         cancel_event: threading.Event,
     ) -> None:
-        assert self.session is not None
-
         def _approval_fn(name: str, args: Dict[str, Any], summary: str, preview: str) -> bool:
             if self.auto_approve and not tool_requires_explicit_approval(name, args):
                 return True
@@ -967,39 +1042,48 @@ class ClichatTUI(App[None]):
 
             with self._state_lock:
                 self._pending_approval_event = None
-            return self._pending_approval_result
+                return self._pending_approval_result
 
         def _on_thinking(delta: str) -> None:
-            self.call_from_thread(self._append_thinking_ui, turn_card, delta)
+            self._safe_call_from_thread(self._append_thinking_ui, turn_card, delta)
 
         def _on_content(delta: str) -> None:
-            self.call_from_thread(self._append_content_ui, turn_card, delta)
+            self._safe_call_from_thread(self._append_content_ui, turn_card, delta)
 
         def _on_tool_start(name: str, args: Dict[str, Any], summary: str, preview: str) -> None:
-            self.call_from_thread(self._mount_tool_card, summary, preview)
+            self._safe_call_from_thread(self._mount_tool_card, summary, preview)
 
         def _on_tool_end(name: str, approved: bool, output: str) -> None:
-            self.call_from_thread(self._finish_tool_card, approved, output)
+            self._safe_call_from_thread(self._finish_tool_card, approved, output)
 
         result: Dict[str, Any] = {"cancelled": False}
         error_msg: Optional[str] = None
-        try:
-            result = run_agent_turn(
-                self.session,
-                prompt_text,
-                workspace_root=self.workspace_root,
-                approval_fn=_approval_fn,
-                on_thinking_delta=_on_thinking,
-                on_content_delta=_on_content,
-                on_tool_start=_on_tool_start,
-                on_tool_end=_on_tool_end,
-                undo_stack=self.undo_stack,
-                cancel_event=cancel_event,
-            )
-        except Exception as exc:
-            error_msg = str(exc)
+        with self._session_lock:
+            if self._unmounting or self.session is None:
+                self._close_session_if_unmounting()
+                with self._state_lock:
+                    self._busy = False
+                    self._cancel_event = None
+                return
+            try:
+                result = run_agent_turn(
+                    self.session,
+                    prompt_text,
+                    workspace_root=self.workspace_root,
+                    approval_fn=_approval_fn,
+                    on_thinking_delta=_on_thinking,
+                    on_content_delta=_on_content,
+                    on_tool_start=_on_tool_start,
+                    on_tool_end=_on_tool_end,
+                    undo_stack=self.undo_stack,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                error_msg = str(exc)
+            finally:
+                self._close_session_if_unmounting()
 
-        self.call_from_thread(
+        self._safe_call_from_thread(
             self._on_turn_finished,
             turn_card,
             bool(result.get("cancelled")),
@@ -1007,19 +1091,23 @@ class ClichatTUI(App[None]):
         )
 
     def _append_thinking_ui(self, turn_card: AssistantTurnCard, delta: str) -> None:
+        near_bottom = self._is_transcript_near_bottom()
         turn_card.append_thinking(delta)
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        if near_bottom:
+            self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
 
     def _append_content_ui(self, turn_card: AssistantTurnCard, delta: str) -> None:
+        # AssistantTurnCard._drain_md_loop scrolls post-write when already near bottom
         turn_card.append_content(delta)
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
 
     def _mount_tool_card(self, summary: str, preview: str) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
+        near_bottom = self._is_transcript_near_bottom()
         card = ToolCallCard(summary, preview)
         self._current_tool_card = card
         transcript.mount(card)
-        transcript.scroll_end(animate=False)
+        if near_bottom:
+            transcript.scroll_end(animate=False)
 
     def _finish_tool_card(self, approved: bool, output: str) -> None:
         if self._current_tool_card is not None:
@@ -1029,7 +1117,7 @@ class ClichatTUI(App[None]):
 
     def _show_permission_prompt(self, summary: str, preview: str) -> None:
         bar = self.query_one("#permission-bar")
-        self.query_one("#permission-title", Static).update(f"Allow tool: {summary}?")
+        self.query_one("#permission-title", Static).update(Text(f"Allow tool: {summary}?"))
         self.query_one("#permission-preview-text", Static).update(Text(preview or "(no diff preview)"))
         bar.display = True
         self.query_one("#btn-allow", Button).focus()
@@ -1038,9 +1126,10 @@ class ClichatTUI(App[None]):
         if auto_all:
             self.auto_approve = True
         self.query_one("#permission-bar").display = False
-        self._pending_approval_result = allowed
-        if self._pending_approval_event is not None:
-            self._pending_approval_event.set()
+        with self._state_lock:
+            self._pending_approval_result = allowed
+            if self._pending_approval_event is not None:
+                self._pending_approval_event.set()
         self.query_one("#composer", PromptTextArea).focus()
         self._refresh_sidebar()
 
@@ -1071,12 +1160,15 @@ class ClichatTUI(App[None]):
         cancelled: bool,
         error_msg: Optional[str],
     ) -> None:
-        self._busy = False
-        self._cancel_event = None
+        with self._state_lock:
+            self._busy = False
+            self._cancel_event = None
+        near_bottom = self._is_transcript_near_bottom()
         stats = self.session.last_stats if self.session else None
         turn_card.finalize(cancelled=cancelled, stats=stats)
         if error_msg:
             self._post_system_note(f"Error: {error_msg}")
         self._refresh_header_and_sidebar()
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        if near_bottom:
+            self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
         self.query_one("#composer", PromptTextArea).focus()

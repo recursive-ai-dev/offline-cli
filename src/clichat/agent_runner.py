@@ -31,16 +31,21 @@ from .agent_tools import (
     preview_tool_action,
     tool_requires_explicit_approval,
 )
-from .chat import ChatSession
+from .chat import ChatSession, ContextOverflowError
 from .parsers import (
     CONTINUE_NUDGE,
-    looks_unfinished,
-    StreamingReasoningParser,
-    template_opens_thinking,
+    TOOL_OUTPUT_CHAR_LIMIT,
+    TOOL_TRANSCRIPT_SCAFFOLD_KEY,
     ToolLoopDetector,
+    cap_tool_output,
+    collect_streamed_tool_response,
+    extract_retained_tool_transcript,
+    looks_unfinished,
+    parse_tool_arguments,
+    template_opens_thinking,
+    validate_tool_arguments,
 )
 from .tools import model_supports_native_tools, sanitize_untrusted_tool_output
-
 
 DONE_MARKER = "[TASK_COMPLETE]"
 
@@ -56,33 +61,7 @@ class _RoundResult:
 
 def _parse_tool_arguments(raw: Any) -> Tuple[Dict[str, Any], Optional[str]]:
     """Return (arguments, error). Errors are fed back to the model, not swallowed."""
-    if isinstance(raw, dict):
-        return raw, None
-    text = raw if isinstance(raw, str) else "{}"
-    try:
-        parsed = json.loads(text or "{}")
-    except Exception as exc:
-        excerpt = text[:300]
-        return {}, f"arguments were not valid JSON ({exc}). Received: {excerpt}"
-    if not isinstance(parsed, dict):
-        return {}, f"arguments must be a JSON object, got {type(parsed).__name__}"
-    return parsed, None
-
-
-def _finalize_native_calls(slots: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
-    calls: List[Dict[str, Any]] = []
-    for idx in sorted(slots):
-        slot = slots[idx]
-        parts = slot.get("name_parts") or []
-        name = "".join(parts).strip()
-        # Some backends resend the full name on every chunk; recover gracefully.
-        if name not in AGENT_TOOL_NAMES and parts:
-            first = parts[0].strip()
-            if first in AGENT_TOOL_NAMES:
-                name = first
-        args, err = _parse_tool_arguments(slot.get("raw_args") or "{}")
-        calls.append({"id": slot["id"], "name": name, "arguments": args, "args_error": err})
-    return calls
+    return parse_tool_arguments(raw)
 
 
 def _stream_round(
@@ -94,95 +73,22 @@ def _stream_round(
     on_content_delta: Optional[Callable[[str], None]],
     cancel_event: Optional[threading.Event],
 ) -> _RoundResult:
-    result = _RoundResult()
-    thinking_parts: List[str] = []
-    visible_parts: List[str] = []
-    slots: Dict[int, Dict[str, Any]] = {}
-    id_to_idx: Dict[str, int] = {}
-    parser = StreamingReasoningParser(initial_in_thinking=opens_thinking)
-
-    def emit(pieces: List[Tuple[str, str]]) -> None:
-        for kind, piece in pieces:
-            if result.first_token is None:
-                result.first_token = time.perf_counter()
-            if kind == "thinking":
-                thinking_parts.append(piece)
-                if on_thinking_delta is not None:
-                    on_thinking_delta(piece)
-            else:
-                visible_parts.append(piece)
-                if on_content_delta is not None:
-                    on_content_delta(piece)
-
     stream = session.llm.create_chat_completion(**kwargs)
-    try:
-        if isinstance(stream, dict):
-            choices = stream.get("choices") or []
-            if choices:
-                msg = choices[0].get("message") or {}
-                text_val = str(msg.get("content") or choices[0].get("text") or "")
-                if text_val:
-                    emit(parser.feed(text_val) + parser.flush())
-                for i, tc in enumerate(msg.get("tool_calls") or []):
-                    fn = tc.get("function") or {}
-                    name = str(fn.get("name") or "").strip()
-                    if not name:
-                        continue
-                    args, err = _parse_tool_arguments(fn.get("arguments") or "{}")
-                    result.calls.append({
-                        "id": str(tc.get("id") or f"call_{i + 1}"),
-                        "name": name, "arguments": args, "args_error": err,
-                    })
-                if result.calls and result.first_token is None:
-                    result.first_token = time.perf_counter()
-        else:
-            for chunk in stream:
-                if cancel_event is not None and cancel_event.is_set():
-                    result.cancelled = True
-                    break
-                if not isinstance(chunk, dict):
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                piece_raw = delta.get("content") or ""
-                if piece_raw:
-                    emit(parser.feed(str(piece_raw)))
-                for tc in delta.get("tool_calls") or []:
-                    if result.first_token is None:
-                        result.first_token = time.perf_counter()
-                    idx = tc.get("index")
-                    if idx is None:
-                        tid = str(tc.get("id") or "")
-                        idx = id_to_idx.get(tid) if tid in id_to_idx else (max(slots) + 1 if slots else 0)
-                    idx = int(idx)
-                    if tc.get("id"):
-                        id_to_idx[str(tc["id"])] = idx
-                    slot = slots.setdefault(idx, {
-                        "id": str(tc.get("id") or f"call_{idx + 1}"),
-                        "name_parts": [], "raw_args": "",
-                    })
-                    if tc.get("id"):
-                        slot["id"] = str(tc["id"])
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        slot["name_parts"].append(str(fn["name"]))
-                    if fn.get("arguments"):
-                        slot["raw_args"] += str(fn["arguments"])
-            emit(parser.flush())
-    finally:
-        if hasattr(stream, "close"):
-            try:
-                stream.close()
-            except Exception:
-                pass
-
-    result.thinking = "".join(thinking_parts).strip()
-    result.visible = "".join(visible_parts)
-    if slots:
-        result.calls = _finalize_native_calls(slots)
-    return result
+    collected = collect_streamed_tool_response(
+        stream,
+        initial_in_thinking=opens_thinking,
+        on_thinking_delta=on_thinking_delta,
+        on_content_delta=on_content_delta,
+        cancel_event=cancel_event,
+        allowed_tool_names=AGENT_TOOL_NAMES,
+    )
+    return _RoundResult(
+        thinking=collected.thinking,
+        visible=collected.visible,
+        calls=collected.calls,
+        cancelled=collected.cancelled,
+        first_token=collected.first_token_at,
+    )
 
 
 def _completion_kwargs(session: ChatSession) -> Dict[str, Any]:
@@ -208,7 +114,9 @@ def _final_summary(
     session: ChatSession, convo: List[Dict[str, Any]], budget: Any,
     opens_thinking: bool, instruction: str,
 ) -> str:
-    convo.append({"role": "user", "content": instruction})
+    convo.append(
+        {"role": "user", "content": instruction, TOOL_TRANSCRIPT_SCAFFOLD_KEY: True}
+    )
     session._trim_tool_loop_context(convo, budget)
     outbound = session._prepare_outbound_messages(convo, record_notice=True)
     kwargs = {**_completion_kwargs(session), "messages": outbound, "stream": False}
@@ -247,8 +155,11 @@ def run_agent_turn(
     """Execute one user turn in coding-agent mode with live streaming.
 
     Returns {"content", "thinking", "cancelled", "rounds", "stop_reason",
-             "tools_executed", "tools_denied", "duration_s", "activity"}.
-    stop_reason: completed | cancelled | loop_detected | max_rounds | time_budget.
+             "tools_executed", "tools_denied", "duration_s", "activity",
+             "transcript"} — transcript is the bounded tool-exchange slice
+    persisted into session history between the user prompt and final reply.
+    stop_reason: completed | cancelled | loop_detected | max_rounds | time_budget |
+    context_overflow.
     Note: run_command always goes through approval_fn regardless of
     auto_approve_readonly; the UI should honour tool_requires_explicit_approval.
     """
@@ -290,6 +201,14 @@ def run_agent_turn(
     else:
         convo.insert(0, {"role": "system", "content": autopilot_note})
 
+    # Persisted-transcript slice starts right after the current user prompt;
+    # intra-turn trimming may insert a tombstone there, which the extractor
+    # drops, so the index stays valid for the life of the turn.
+    transcript_start = next(
+        (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
+        len(convo),
+    )
+
     budget = session._prompt_budget(session.max_tokens)
     t_first: Optional[float] = None
     total_thinking: List[str] = []
@@ -301,6 +220,7 @@ def run_agent_turn(
     last_round_denied = False
     tools_executed = 0
     tools_denied = 0
+    retained_transcript: List[Dict[str, Any]] = []
     activity: List[Dict[str, Any]] = []
     loop_detector = ToolLoopDetector()
 
@@ -354,6 +274,7 @@ def run_agent_turn(
                         "role": "user",
                         "content": "You didn't output a response or a tool call. "
                                    "Continue with the task or provide your final answer.",
+                        TOOL_TRANSCRIPT_SCAFFOLD_KEY: True,
                     })
                     continue
                 done = DONE_MARKER in visible_text
@@ -363,7 +284,10 @@ def run_agent_turn(
                     consecutive_nudges += 1
                     if visible_text.strip():
                         convo.append({"role": "assistant", "content": visible_text})
-                    convo.append({"role": "user", "content": CONTINUE_NUDGE})
+                    convo.append({
+                        "role": "user", "content": CONTINUE_NUDGE,
+                        TOOL_TRANSCRIPT_SCAFFOLD_KEY: True,
+                    })
                     continue
                 final_content = visible_text.replace(DONE_MARKER, "").rstrip()
                 break
@@ -397,7 +321,7 @@ def run_agent_turn(
             round_call_sigs: List[str] = []
             round_denied = 0
             halt_reason: Optional[str] = None
-            for tc_idx, tc in enumerate(calls):
+            for tc in calls:
                 if cancel_event is not None and cancel_event.is_set():
                     stop_reason = "cancelled"
                     break
@@ -427,6 +351,9 @@ def run_agent_turn(
                 elif tc.get("args_error"):
                     output = (f"Tool error: arguments for '{name}' {tc['args_error']} "
                               "Re-issue the call with valid JSON arguments.")
+                elif validation_error := validate_tool_arguments(name, args, AGENT_TOOL_SCHEMAS):
+                    output = (f"Tool error: arguments for '{name}' {validation_error}. "
+                              "Re-issue the call with corrected arguments.")
                 else:
                     try:
                         if (auto_approve_readonly and name in READONLY_TOOL_NAMES
@@ -448,6 +375,10 @@ def run_agent_turn(
                             output = f"Tool error: {exc}"
                     else:
                         output = "Tool execution denied by user."
+
+                output = cap_tool_output(
+                    output, limit=min(TOOL_OUTPUT_CHAR_LIMIT, max(1000, budget * 2))
+                )
 
                 if approved:
                     tools_executed += 1
@@ -513,6 +444,20 @@ def run_agent_turn(
                     }.get(stop_reason, "No response produced.")
                 if on_content_delta is not None:
                     on_content_delta(final_content)
+    except ContextOverflowError as exc:
+        # Mid-turn overflow after tools ran: commit a partial transcript with
+        # a stop note instead of rolling back work already done to files.
+        if tools_executed or activity:
+            stop_reason = "context_overflow"
+            final_content = (
+                "[Stopped: context limit reached during tool execution. "
+                f"{tools_executed} tool call(s) had executed before stopping. "
+                f"Detail: {exc}]"
+            )
+        else:
+            session.messages = saved_messages
+            session._sync_active_branch()
+            raise
     except Exception:
         session.messages = saved_messages
         session._sync_active_branch()
@@ -520,6 +465,13 @@ def run_agent_turn(
 
     cancelled = stop_reason == "cancelled"
     if final_content:
+        if tools_executed or activity:
+            retained_transcript = extract_retained_tool_transcript(
+                convo,
+                start_index=transcript_start,
+                max_total_chars=max(2000, budget * 2),
+            )
+            session.messages.extend(retained_transcript)
         session.messages.append({"role": "assistant", "content": final_content})
         session._sync_active_branch(touch=True)
         t_end = time.perf_counter()
@@ -539,4 +491,5 @@ def run_agent_turn(
         "tools_denied": tools_denied,
         "duration_s": round(time.perf_counter() - t_start, 3),
         "activity": activity,
+        "transcript": retained_transcript,
     }

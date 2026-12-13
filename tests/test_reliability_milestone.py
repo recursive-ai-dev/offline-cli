@@ -124,8 +124,8 @@ class ContextSystemPromptReliabilityTests(unittest.TestCase):
         for fmt in ("gemma", "mistral-instruct", "vicuna", "intel", "openbuddy", "phind"):
             captured = []
 
-            def fake_completion(**kwargs):
-                captured.append(kwargs["messages"])
+            def fake_completion(_captured=captured, **kwargs):
+                _captured.append(kwargs["messages"])
                 return iter([{"choices": [{"delta": {"content": "ack"}}]}])
 
             llm = MagicMock()
@@ -166,8 +166,8 @@ class ContextSystemPromptReliabilityTests(unittest.TestCase):
         for tpl in templates:
             captured = []
 
-            def fake_completion(**kwargs):
-                captured.append(kwargs["messages"])
+            def fake_completion(_captured=captured, **kwargs):
+                _captured.append(kwargs["messages"])
                 return iter([{"choices": [{"delta": {"content": "ok"}}]}])
 
             llm = MagicMock()
@@ -705,7 +705,7 @@ class ToolSandboxSecurityTests(unittest.TestCase):
                 session.complete_with_tools(
                     "calc",
                     approval_fn=bad_approver,
-                    on_tool_result=lambda n, ok, out: results.append((n, ok, out)),
+                    on_tool_result=lambda n, ok, out, _res=results: _res.append((n, ok, out)),
                 )
                 self.assertEqual(results[0][1], False)
                 mock_exec.assert_not_called()
@@ -949,7 +949,7 @@ class AgentToolsTOCTOUAndSymlinkTests(unittest.TestCase):
 
     def test_write_file_blocks_symlink_escape_and_toctou(self) -> None:
         """Test that write_file blocks symlink escapes and is TOCTOU-safe."""
-        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
+        from clichat.agent_tools import FileChangeRecord, execute_agent_tool
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -995,7 +995,7 @@ class AgentToolsTOCTOUAndSymlinkTests(unittest.TestCase):
 
     def test_edit_file_blocks_symlink_escape_and_toctou(self) -> None:
         """Test that edit_file blocks symlink escapes and is TOCTOU-safe."""
-        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
+        from clichat.agent_tools import FileChangeRecord, execute_agent_tool
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -1035,7 +1035,11 @@ class AgentToolsTOCTOUAndSymlinkTests(unittest.TestCase):
 
     def test_revert_last_file_change_blocks_symlink_escape(self) -> None:
         """Test that revert_last_file_change is safe against symlink TOCTOU."""
-        from clichat.agent_tools import execute_agent_tool, revert_last_file_change, FileChangeRecord
+        from clichat.agent_tools import (
+            FileChangeRecord,
+            execute_agent_tool,
+            revert_last_file_change,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -1099,8 +1103,9 @@ class AgentToolsTOCTOUAndSymlinkTests(unittest.TestCase):
 
     def test_concurrent_toctou_write_file_race(self) -> None:
         """Test concurrent TOCTOU race on write_file never leaks outside workspace."""
-        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
         import threading
+
+        from clichat.agent_tools import FileChangeRecord, execute_agent_tool
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -1159,8 +1164,9 @@ class AgentToolsTOCTOUAndSymlinkTests(unittest.TestCase):
 
     def test_concurrent_toctou_edit_file_race(self) -> None:
         """Test concurrent TOCTOU race on edit_file never leaks outside workspace."""
-        from clichat.agent_tools import execute_agent_tool, FileChangeRecord
         import threading
+
+        from clichat.agent_tools import FileChangeRecord, execute_agent_tool
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

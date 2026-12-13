@@ -189,4 +189,5 @@ def test_pinned_state_round_trips_and_sorts_first(
 
     monkeypatch.setattr(main_mod, "SESSION_DIR", tmp_path)
     records = main_mod._list_saved_session_records()
-    assert [r["stem"] for r in records][0] == "pinned"
+    assert records[0]["stem"] == "pinned"
+

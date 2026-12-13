@@ -13,19 +13,31 @@ resolving the tool executor through the ``clichat.chat`` module namespace, so
 import copy
 import hashlib
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .context_window import ContextOverflowError
-from .parsers import CONTINUE_NUDGE, ToolLoopDetector, looks_unfinished
+from .parsers import (
+    CONTINUE_NUDGE,
+    TOOL_OUTPUT_CHAR_LIMIT,
+    TOOL_TRANSCRIPT_SCAFFOLD_KEY,
+    ToolLoopDetector,
+    cap_tool_output,
+    collect_streamed_tool_response,
+    extract_retained_tool_transcript,
+    looks_unfinished,
+    template_opens_thinking,
+    validate_tool_arguments,
+)
 from .rag import format_rag_prompt, query_index
 from .tools import (
     TOOL_NAMES,
     TOOL_SCHEMAS,
     build_tool_fallback_instructions,
-    collect_response_with_tool_calls,
     model_supports_native_tools,
+    parse_tool_calls_from_text,
     sanitize_untrusted_tool_output,
 )
 
@@ -54,8 +66,26 @@ class ToolLoopMixin:
         response_format: Optional[dict] = None,
         grammar: Any = None,
         max_rounds: int = 50,
+        cancel_event: Optional[threading.Event] = None,
+        time_budget_s: Optional[float] = None,
+        on_thinking_delta: Optional[Callable[[str], None]] = None,
+        on_content_delta: Optional[Callable[[str], None]] = None,
+        transcript_out: Optional[List[dict]] = None,
     ) -> str:
-        """Run a multi-turn local tool-calling loop with explicit per-call user approval."""
+        """Run a multi-turn local tool-calling loop with explicit per-call user approval.
+
+        When ``transcript_out`` (a list) is supplied, the bounded persisted
+        tool-exchange slice of this turn is extended into it just before
+        returning, so interactive callers can retain what the tools did in
+        session history; single-shot callers leave it ``None``.
+
+        Mirrors the TUI agent loop: shared streaming collector (reasoning
+        split + native tool-call assembly), ``args_error``/schema-validation
+        feedback instead of empty-args execution, per-result output capping,
+        loop-detector circuit-breaker with a clean finalize pass, optional
+        cancellation/time budget, and partial-commit (stop note) on mid-turn
+        context overflow rather than rolling back the whole turn.
+        """
         assert self.llm is not None
         native_tools = model_supports_native_tools(self.llm)
         sandbox_root = (tools_root or self.tools_root).expanduser().resolve()
@@ -68,7 +98,21 @@ class ToolLoopMixin:
             else:
                 convo.insert(0, {"role": "system", "content": tool_note})
 
+        metadata = getattr(self.llm, "metadata", None)
+        tmpl = self._resolve_chat_template(metadata) if isinstance(metadata, dict) else None
+        opens_thinking = template_opens_thinking(tmpl)
+
+        # Persisted-transcript slice starts right after the working prompt's
+        # last user message; intra-turn trimming may insert a tombstone
+        # there, which the extractor drops, so the index stays valid.
+        transcript_start = next(
+            (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
+            len(convo),
+        )
+
         t_start = time.perf_counter()
+        deadline = t_start + time_budget_s if time_budget_s else None
+        t_first: Optional[float] = None
         final_text = ""
         budget = self._prompt_budget(max_tokens)
         last_prompt_tokens: Optional[int] = None
@@ -77,13 +121,27 @@ class ToolLoopMixin:
         loop_detector = ToolLoopDetector()
 
         nudges = 0
+        halt_reason: Optional[str] = None
+        overflowed = False
         for _ in range(max_rounds):
-            self._trim_tool_loop_context(convo, budget)
-            outbound = self._prepare_outbound_messages(convo, record_notice=True)
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if deadline is not None and time.perf_counter() >= deadline:
+                halt_reason = "time_budget"
+                break
             try:
-                last_prompt_tokens = self._count_messages_tokens(convo)["used"]
-            except Exception:
-                last_prompt_tokens = None
+                self._trim_tool_loop_context(convo, budget)
+            except ContextOverflowError as exc:
+                overflowed = True
+                final_text = f"[Stopped: context limit reached during tool execution. {exc}]"
+                break
+            last_prompt_tokens = getattr(self, "_last_trim_token_count", None)
+            if last_prompt_tokens is None:
+                try:
+                    last_prompt_tokens = self._count_messages_tokens(convo)["used"]
+                except Exception:
+                    last_prompt_tokens = None
+            outbound = self._prepare_outbound_messages(convo, record_notice=True)
             kwargs: Dict[str, Any] = {
                 "messages": outbound,
                 "temperature": self.temperature,
@@ -106,7 +164,27 @@ class ToolLoopMixin:
                 kwargs["tool_choice"] = "auto"
 
             raw_resp = self.llm.create_chat_completion(**kwargs)
-            text, calls = collect_response_with_tool_calls(raw_resp)
+            collected = collect_streamed_tool_response(
+                raw_resp,
+                initial_in_thinking=opens_thinking,
+                on_thinking_delta=on_thinking_delta,
+                on_content_delta=on_content_delta,
+                cancel_event=cancel_event,
+                allowed_tool_names=TOOL_NAMES,
+            )
+            if collected.first_token_at is not None and t_first is None:
+                t_first = collected.first_token_at
+            if collected.cancelled:
+                final_text = collected.visible.strip()
+                break
+
+            text = collected.visible
+            calls = collected.calls
+            if not calls and text:
+                cleaned_text, text_calls = parse_tool_calls_from_text(text)
+                if text_calls:
+                    text = cleaned_text
+                    calls = text_calls
 
             if not calls:
                 if (len(convo) > len(working_messages) and nudges < 3
@@ -114,15 +192,18 @@ class ToolLoopMixin:
                     nudges += 1
                     if text.strip():
                         convo.append({"role": "assistant", "content": text})
-                    convo.append({"role": "user", "content": CONTINUE_NUDGE})
+                    convo.append({
+                        "role": "user", "content": CONTINUE_NUDGE,
+                        TOOL_TRANSCRIPT_SCAFFOLD_KEY: True,
+                    })
                     continue
-                final_text = text
+                final_text = text.strip()
                 break
 
             if native_tools:
                 convo.append({
                     "role": "assistant",
-                    "content": text or None,
+                    "content": text.strip() or None,
                     "tool_calls": [
                         {
                             "id": tc["id"],
@@ -146,9 +227,29 @@ class ToolLoopMixin:
             for tc in calls:
                 name = str(tc.get("name") or "").strip()
                 args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
-                if name not in TOOL_NAMES:
+
+                if halt_reason is not None:
+                    approved = False
+                    output = f"[Tool skipped: {halt_reason} stopped tool execution.]"
+                elif cancel_event is not None and cancel_event.is_set():
+                    halt_reason = "cancelled"
+                    approved = False
+                    output = "[Tool skipped: turn cancelled.]"
+                elif deadline is not None and time.perf_counter() >= deadline:
+                    halt_reason = "time_budget"
+                    approved = False
+                    output = "[Tool skipped: time budget exhausted.]"
+                elif name not in TOOL_NAMES:
                     approved = False
                     output = f"Tool error: Unknown local tool: {name}"
+                elif tc.get("args_error"):
+                    approved = False
+                    output = (f"Tool error: arguments for '{name}' {tc['args_error']} "
+                              "Re-issue the call with valid JSON arguments.")
+                elif validation_error := validate_tool_arguments(name, args, TOOL_SCHEMAS):
+                    approved = False
+                    output = (f"Tool error: arguments for '{name}' {validation_error}. "
+                              "Re-issue the call with corrected arguments.")
                 else:
                     approved = False
                     if callable(approval_fn):
@@ -166,6 +267,10 @@ class ToolLoopMixin:
                     else:
                         output = "Tool execution denied by user."
 
+                output = cap_tool_output(
+                    output, limit=min(TOOL_OUTPUT_CHAR_LIMIT, max(1000, budget * 2))
+                )
+
                 if on_tool_result is not None:
                     on_tool_result(name, approved, output)
 
@@ -180,14 +285,13 @@ class ToolLoopMixin:
                 if warning:
                     output = f"{output}\n\n{warning}"
 
-                # Stage 2: Circuit breaker
-                if loop_detector.check_circuit_breaker():
+                # Stage 2: Circuit breaker (finalize pass below summarizes)
+                if halt_reason is None and loop_detector.check_circuit_breaker():
                     output = (
                         f"{output}\n\n[Loop detected: circuit breaker triggered. "
                         f"Stopping tool execution and summarizing progress.]"
                     )
-                    final_text = output
-                    break
+                    halt_reason = "loop_detected"
 
                 convo.append({
                     "role": "tool",
@@ -200,40 +304,63 @@ class ToolLoopMixin:
             if round_call_sigs:
                 loop_detector.record_round(tuple(round_call_sigs))
 
-            if final_text:
+            if halt_reason is not None:
                 break
 
-        if not final_text and len(convo) > len(working_messages):
-            # Finalize cleanly without tools if max_rounds ended on tool output.
-            self._trim_tool_loop_context(convo, budget)
+        if (
+            not final_text
+            and not overflowed
+            and not (cancel_event is not None and cancel_event.is_set())
+            and len(convo) > len(working_messages)
+        ):
+            # Finalize cleanly without tools if max_rounds/halt ended on tool output.
             convo.append({
                 "role": "user",
                 "content": "Provide your final answer now using only the tool results gathered above.",
+                TOOL_TRANSCRIPT_SCAFFOLD_KEY: True,
             })
-            outbound = self._prepare_outbound_messages(convo, record_notice=True)
             try:
-                last_prompt_tokens = self._count_messages_tokens(convo)["used"]
-            except Exception:
-                last_prompt_tokens = None
-            final_kwargs: Dict[str, Any] = {
-                "messages": outbound,
-                "temperature": self.temperature,
-                "top_p": self.top_p,
-                "top_k": self.top_k,
-                "min_p": self.min_p,
-                "repeat_penalty": self.repeat_penalty,
-                "max_tokens": max_tokens,
-                "seed": self._effective_seed(),
-                "stream": True,
-            }
-            if stop:
-                final_kwargs["stop"] = list(stop)
-            if response_format is not None:
-                final_kwargs["response_format"] = response_format
-            if grammar is not None:
-                final_kwargs["grammar"] = grammar
-            raw_final = self.llm.create_chat_completion(**final_kwargs)
-            final_text, _ = collect_response_with_tool_calls(raw_final)
+                self._trim_tool_loop_context(convo, budget)
+            except ContextOverflowError as exc:
+                overflowed = True
+                final_text = f"[Stopped: context limit reached during tool execution. {exc}]"
+            if not overflowed:
+                last_prompt_tokens = getattr(self, "_last_trim_token_count", None)
+                outbound = self._prepare_outbound_messages(convo, record_notice=True)
+                final_kwargs: Dict[str, Any] = {
+                    "messages": outbound,
+                    "temperature": self.temperature,
+                    "top_p": self.top_p,
+                    "top_k": self.top_k,
+                    "min_p": self.min_p,
+                    "repeat_penalty": self.repeat_penalty,
+                    "max_tokens": max_tokens,
+                    "seed": self._effective_seed(),
+                    "stream": True,
+                }
+                if stop:
+                    final_kwargs["stop"] = list(stop)
+                if response_format is not None:
+                    final_kwargs["response_format"] = response_format
+                if grammar is not None:
+                    final_kwargs["grammar"] = grammar
+                raw_final = self.llm.create_chat_completion(**final_kwargs)
+                collected_final = collect_streamed_tool_response(
+                    raw_final,
+                    initial_in_thinking=opens_thinking,
+                    cancel_event=cancel_event,
+                    allowed_tool_names=TOOL_NAMES,
+                )
+                final_text = collected_final.visible.strip()
+
+        if transcript_out is not None:
+            transcript_out.extend(
+                extract_retained_tool_transcript(
+                    convo,
+                    start_index=transcript_start,
+                    max_total_chars=max(2000, budget * 2),
+                )
+            )
 
         if final_text:
             t_end = time.perf_counter()
@@ -241,7 +368,7 @@ class ToolLoopMixin:
                 final_text,
                 max(1, len(final_text) // 4),
                 t_start,
-                t_end,
+                t_first if t_first is not None else t_end,
                 t_end,
                 prompt_tokens=last_prompt_tokens,
             )
@@ -257,6 +384,10 @@ class ToolLoopMixin:
         tools_root: Optional[Path] = None,
         on_tool_result: Optional[Callable[[str, bool, str], None]] = None,
         rag_query: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        time_budget_s: Optional[float] = None,
+        on_thinking_delta: Optional[Callable[[str], None]] = None,
+        on_content_delta: Optional[Callable[[str], None]] = None,
     ) -> str:
         """Execute an interactive chat turn with opt-in, approval-gated local tools."""
         if self.llm is None:
@@ -267,6 +398,7 @@ class ToolLoopMixin:
         self._turn_rag_prompt = None
         self._turn_rag_query = rag_query
         self.messages.append({"role": "user", "content": user_message})
+        transcript: List[dict] = []
         try:
             if self.rag_enabled and self.rag_index:
                 query_text = self._turn_rag_query or user_message
@@ -290,6 +422,11 @@ class ToolLoopMixin:
                 approval_fn=approval_fn,
                 tools_root=tools_root,
                 on_tool_result=on_tool_result,
+                cancel_event=cancel_event,
+                time_budget_s=time_budget_s,
+                on_thinking_delta=on_thinking_delta,
+                on_content_delta=on_content_delta,
+                transcript_out=transcript,
             )
         except Exception:
             self.messages = saved_messages
@@ -300,6 +437,7 @@ class ToolLoopMixin:
             self._turn_rag_query = None
 
         if reply:
+            self.messages.extend(transcript)
             self.messages.append({"role": "assistant", "content": reply})
             self._sync_active_branch(touch=True)
         else:
@@ -318,6 +456,10 @@ class ToolLoopMixin:
         stop: Optional[List[str]] = None,
         response_format: Optional[dict] = None,
         grammar: Any = None,
+        cancel_event: Optional[threading.Event] = None,
+        time_budget_s: Optional[float] = None,
+        on_thinking_delta: Optional[Callable[[str], None]] = None,
+        on_content_delta: Optional[Callable[[str], None]] = None,
     ) -> str:
         """Execute single-shot completion with opt-in, approval-gated local tools."""
         if self.llm is None:
@@ -358,4 +500,8 @@ class ToolLoopMixin:
             stop=stop,
             response_format=response_format,
             grammar=grammar,
+            cancel_event=cancel_event,
+            time_budget_s=time_budget_s,
+            on_thinking_delta=on_thinking_delta,
+            on_content_delta=on_content_delta,
         )

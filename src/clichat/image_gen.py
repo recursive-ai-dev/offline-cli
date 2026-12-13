@@ -719,8 +719,10 @@ class ImageSession:
         global _PROGRESS_HANDLER
         t_start = time.perf_counter()
         if StableDiffusion is _REAL_SD_CLS:
+            # Register outside the lock: it acquires _PROGRESS_LOCK itself and
+            # the lock is non-reentrant, so calling it under the lock deadlocks.
+            _ensure_progress_callback_registered()
             with _PROGRESS_LOCK:
-                _ensure_progress_callback_registered()
                 _PROGRESS_HANDLER = progress_callback
                 try:
                     images = self.sd.generate_image(**gen_kwargs)

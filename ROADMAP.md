@@ -173,6 +173,19 @@ Ongoing quality and maintenance tracks across all horizons.
 > `ContextWindowMixin`. Remaining for `chat.py`: `load_session` and the
 > core remainder (chat.py is now ~1,746 lines; the ~850-line target is
 > still ahead).
+>
+> **H1 `main.py` split completed:** `cli_slash_chat.py` (chat turn dispatch +
+> most `/`-handlers), `cli_slash_session.py` (`/edit`, branches, `/history`,
+> `/undo`, `/regen`, `/tokens`), and `cli_slash_image.py` (image dispatch +
+> handlers) extracted from `main.py` (4,316/3,352 → 1,626 lines), alongside the
+> earlier `cli_helpers.py` and `session.py` extractions. All moved functions
+> are re-exported from `clichat.main` (`x as x` imports) so the compatibility
+> invariants above hold unchanged. Patchable globals are resolved at call
+> time via the lazy `_main_proxy.py` proxy instead of an eager
+> `import clichat.main`, so every helper module is importable directly.
+> Remaining bulk in `main.py` is the Typer command bodies
+> (`chat`/`ask`/`imagine`/`bench`/`batch`); the ~950-line target was not
+> reached.
 
 - **Compatibility Invariants Required by Entry Points & Existing Tests**:
   - Console script entry point in `pyproject.toml`: `clichat = "clichat.main:app"`.
@@ -184,12 +197,12 @@ Ongoing quality and maintenance tracks across all horizons.
     2. `src/clichat/chat_templates.py` (~340 lines): Jinja2 / `llama_chat_format` resolution, `_FormatProbeLlama`, `_supports_system_role`, `_supports_tool_role`, untrusted tool-output nonce spotlighting & control-token sanitization, `_prepare_outbound_messages`, special token resolution, and `_count_messages_tokens` (`ChatTemplateMixin`).
     3. `src/clichat/context_window.py` (~300 lines): `ContextOverflowError`, headroom/budget calculation, local summarization (`_summarize_messages_local`, `compact_history`), turn trimming (`_drop_oldest_turn`, `_prepare_context_for_chat`), and `_trim_tool_loop_context` (`ContextWindowMixin`).
     4. `src/clichat/chat.py` (~850 lines): core `ChatSession` lifecycle, model load/reload, runtime tuning setters, streaming chat/edit/regen/undo, `complete`, `_run_tool_loop`, `chat_with_tools`, `complete_with_tools` (referencing `Llama` and `execute_local_tool` through `clichat.chat` module globals so `@patch("clichat.chat.Llama")` and `@patch("clichat.chat.execute_local_tool")` always intercept), plus public re-exports.
-  - [ ] **Split `src/clichat/main.py` (4,316 lines) into 5 focused modules**:
-    1. `src/clichat/cli_helpers.py` (~520 lines): config/CLI setting resolution, model discovery/selection UI, prompt card resolution, model info panel rendering, `ChatSession`/`ImageSession` builders, image progress feedback, grammar/JSON constraint compilation, and tool approval prompts (accessing `console`, `err_console`, `MODEL_DIR`, `SESSION_DIR`, `Prompt`, `Confirm` dynamically from `clichat.main` so test reassignments work transparently).
-    2. `src/clichat/cli_slash_session.py` (~420 lines): `/history`, `/undo`, `/regen`, `/tokens`, `/edit`, `/fork`, `/branches`, `/switch`, `/tag`, `/save`, `/load`, `/recover`, and crash-recovery checkpoint helpers.
-    3. `src/clichat/cli_slash_chat.py` (~650 lines): interactive chat turn dispatch (`_send_chat_message`, `_dispatch_user_input`, `_stream_response`, `_handle_command`) and `/help`, `/params`, `/set`, `/compact`, `/preset`, `/markdown`, `/ctx-policy`, `/info`, `/context`, `/char`, `/system`, `/charfile`, `/prompts`, `/attach`, `/index`, `/rag`, `/tools`, `/model`, `/multiline`, `/speed`.
-    4. `src/clichat/cli_slash_image.py` (~350 lines): interactive diffusion mode dispatch (`_dispatch_image_input`, `_handle_image_command`, `_handle_image_set`, `_show_image_help`, `_show_image_params`, `_run_image_prompt`).
-    5. `src/clichat/main.py` (~950 lines): Typer `app`, top-level CLI subcommands (`list`, `config`, `info`, `index`, `bench`, `batch`, `chat`, `ask`, `imagine`, `tui`, `code`), runtime globals, and backward-compatible re-exports.
+  - [x] **Split `src/clichat/main.py` (4,316 lines) into 5 focused modules** (done; `main.py` now 1,626 lines):
+    1. `src/clichat/cli_helpers.py` (927 lines): config/CLI setting resolution, model discovery/selection UI, prompt card resolution, model info panel rendering, `ChatSession`/`ImageSession` builders, image progress feedback, grammar/JSON constraint compilation, and tool approval prompts (accessing `console`, `err_console`, `MODEL_DIR`, `SESSION_DIR`, `Prompt`, `Confirm` dynamically from `clichat.main` via `_main_proxy` so test reassignments work transparently).
+    2. `src/clichat/cli_slash_session.py` (302 lines): `/history`, `/undo`, `/regen`, `/tokens`, `/edit`, `/fork`, `/branches`, `/switch`, `/tag` (`/save`, `/load`, `/recover`, and crash-recovery helpers live in `src/clichat/session.py`, 276 lines).
+    3. `src/clichat/cli_slash_chat.py` (1,142 lines): interactive chat turn dispatch (`_send_chat_message`, `_dispatch_user_input`, `_stream_response`, `_handle_command`) and `/help`, `/params`, `/set`, `/compact`, `/preset`, `/markdown`, `/ctx-policy`, `/info`, `/context`, `/char`, `/system`, `/charfile`, `/prompts`, `/attach`, `/index`, `/rag`, `/tools`, `/model`, `/multiline`, `/speed`.
+    4. `src/clichat/cli_slash_image.py` (372 lines): interactive diffusion mode dispatch (`_dispatch_image_input`, `_handle_image_command`, `_handle_image_set`, `_show_image_help`, `_show_image_params`, `_run_image_prompt`).
+    5. `src/clichat/main.py` (1,626 lines; ~950 target not reached — remaining bulk is the Typer command bodies): Typer `app`, top-level CLI subcommands (`list`, `config`, `info`, `index`, `bench`, `batch`, `chat`, `ask`, `imagine`, `tui`, `code`), runtime globals, and backward-compatible re-exports.
 
 ---
 
@@ -261,6 +274,30 @@ Ongoing quality and maintenance tracks across all horizons.
 
 ---
 
+#### H5. Agentic Tool-Loop Solidification (done)
+
+Unify and harden the two multi-turn tool loops (TUI `agent_runner` and chat `tool_loop`), which had diverged:
+
+- [x] **Shared streaming collector** (`parsers.collect_streamed_tool_response`): one native tool-call assembly (fragment/full-name-resend tolerant) + reasoning split used by both loops and by `tools.collect_response_with_tool_calls`. Malformed JSON args now surface as `args_error` fed back to the model instead of executing with `{}`.
+- [x] **Schema validation** (`parsers.validate_tool_arguments`): missing-required/type errors are fed back before any approval prompt.
+- [x] **Budget-aware output caps** (`parsers.cap_tool_output`): every tool result capped at `min(12k chars, budget*2)` with head/tail elision, so one huge result can no longer overflow the turn.
+- [x] **Chat loop parity**: `cancel_event`, `time_budget_s`, and thinking/content streaming callbacks added to `_run_tool_loop`/`chat_with_tools`/`complete_with_tools`; circuit-breaker now goes through the finalize summary instead of leaking raw tool output as the reply.
+- [x] **Trim tombstones + cached token estimates** (`context_window._trim_tool_loop_context`): dropped exchanges leave a `[Context trimmed: N exchange(s) omitted…]` note; per-message token estimates are cached per session with exact recounts only as correction passes; final exact count reused for stats (`_last_trim_token_count`).
+- [x] **Partial commit on overflow**: mid-turn `ContextOverflowError` after tools ran commits a stop-note transcript (`stop_reason="context_overflow"` in the agent loop) instead of rolling back the turn while file writes persist.
+- [x] **Anchor+`raw_decode` JSON extraction** in `parsers.parse_all_tool_calls`: spans are anchor→decode-end (plus closing `</tool_call>`/fence), so nested braces in arguments survive.
+- [x] Tests: `tests/test_agent_solidification.py` (14 tests: anchors, collector, validation, caps, breaker finalize, overflow commit, cancel, tombstone, agent validation/overflow).
+
+#### H6. Persisted Tool Transcripts Across Turns (done)
+
+Both loops previously discarded intra-turn `assistant(tool_calls)`/`tool` exchanges at turn end, so later turns (and `/compact`, `/edit`, save/load) could not see what the agent did:
+
+- [x] **Bounded retained slice** (`parsers.extract_retained_tool_transcript`): scaffolding user messages (continue nudges, finalize instructions, trim tombstones — marked with `_clichat_scaffold`, stripped again in `_prepare_outbound_messages` so they never reach a formatter) are dropped; tool results are re-capped at 4k chars and oldest exchanges are dropped whole past a `budget*2` char budget with a tombstone. Both loops commit the slice into `session.messages` between the user prompt and final reply (`run_agent_turn` also returns it as `"transcript"`; `_run_tool_loop` gained an optional `transcript_out` list used by `chat_with_tools`).
+- [x] **Save/load preserves tool fields** (`session_store._normalize_persisted_message`): `tool_calls`/`tool_call_id`/`name` survive round-trips (also via `_reconcile_messages_and_system` for branches); `content=None` native assistants normalize to `""`; private keys from untrusted files are dropped.
+- [x] **Exchange-aware turn helpers**: `_drop_oldest_turn`, `undo_turns`, and `regenerate_last` consume whole tool turns (never orphaning tool results); `prepare_edit` rejects tool-call/tool messages with a pointer to the user prompt and excludes tombstones from replay; `compact_history` renders `tool_calls` in summaries and never keeps an orphaned mid-turn tail.
+- [x] Tests: `tests/test_tool_transcript_persistence.py` (9 tests: extractor caps/drops, chat + agent multiturn visibility, save/load round-trip, undo/regen/edit/trim with exchanges).
+
+---
+
 ## 3. Additional Improvement Opportunities Found During Audit
 
 - **A1. Fix Broken `extract_model_info` Call & Model Leak in `ClichatTUI._load_model_async` (`src/clichat/tui.py:600-612`)**
@@ -291,7 +328,7 @@ Ongoing quality and maintenance tracks across all horizons.
 
 ## 4. Verification Checklist
 - [x] Run `.venv/bin/pytest -q` — all 123 tests (95 baseline + new security, concurrency, parser, RAG, loop-detection, and TUI regression tests) pass with zero warnings/regressions.
-- [ ] Verify every module under `src/clichat/` is cohesive and under ~1,100 lines (`wc -l src/clichat/*.py`).
+- [ ] Verify every module under `src/clichat/` is cohesive and under ~1,100 lines (`wc -l src/clichat/*.py`). (Still over: `main.py` 1,626, `tools.py` 1,317, `info.py` 1,185, `tui.py` 1,174, `chat.py` 1,159, `cli_slash_chat.py` 1,142.)
 - [x] Verify CLI entry points (`clichat --version`, `clichat --help`, `clichat list`, `clichat config --path`) and monkeypatch targets (`clichat.main.*`, `clichat.chat.*`) remain 100% intact (entry points verified live; monkeypatch targets exercised by the test suite).
 
 ### Feature & Workflow Proposals (from TODO2.md, TODO3.md, TODO4.md)
@@ -463,7 +500,7 @@ The key architectural point: **don't put agent state in `ChatSession`**. Keep it
 - [x] **Consolidate active task trackers (done):** Merged into `ROADMAP.md`, which is now the single source of truth.
 
 ## 2. Monolith Decomposition (`main.py` & `chat.py`)
-- [ ] **Break up `src/clichat/main.py` (~171 KB):** Extract CLI argument parsing, slash-command dispatch handlers, session lifecycle management, and startup/model-loading orchestration into dedicated modules (e.g., `cli.py`, `commands.py`, `session.py`).
+- [x] **Break up `src/clichat/main.py` (~171 KB):** Extract CLI argument parsing, slash-command dispatch handlers, session lifecycle management, and startup/model-loading orchestration into dedicated modules (e.g., `cli.py`, `commands.py`, `session.py`). (Done: `cli_helpers.py`, `session.py`, `cli_slash_chat.py`, `cli_slash_session.py`, `cli_slash_image.py`; `main.py` 3,352 → 1,626 lines, remaining bulk is Typer command bodies — see H1 above.)
 - [ ] **Decompose `src/clichat/chat.py` (~106 KB):** Separate streaming token loops, context-window/history pruning, system prompt assembly, and tool-call execution hooks from core inference state.
 - [ ] **Audit `tools.py` (51 KB) vs. `agent_tools.py` (43 KB):** Deduplicate overlapping tool schemas, sandboxing/validation wrappers, and execution dispatch between interactive chat tools and autonomous `agent_runner.py` (21 KB).
 - [ ] **Split `info.py` (45 KB) and `tui.py` (41 KB):** Isolate system/hardware diagnostics and model metadata inspection (`info.py`) from terminal rendering widgets and layout state (`tui.py` / `terminal.py`).

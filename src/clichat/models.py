@@ -15,9 +15,7 @@ def _is_runnable_gguf(path: Path) -> bool:
     if lower.startswith("mmproj") or "-mmproj" in lower or ".mmproj" in lower:
         return False
     shard_match = _SPLIT_SHARD_RE.search(path.name)
-    if shard_match and int(shard_match.group(1)) > 1:
-        return False
-    return True
+    return not (shard_match and int(shard_match.group(1)) > 1)
 
 
 class ModelManager:

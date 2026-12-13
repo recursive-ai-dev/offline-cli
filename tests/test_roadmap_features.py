@@ -20,9 +20,8 @@ from typer.testing import CliRunner
 from clichat import config as cfg_mod
 from clichat import main
 from clichat.chat import ChatSession, ContextOverflowError
-from clichat.info import extract_model_info, format_bytes, format_params, inspect_gguf
+from clichat.info import format_bytes, format_params, inspect_gguf
 from clichat.terminal import (
-    ReadlineSession,
     complete_candidates,
     read_chat_input,
     stream_assistant_output,

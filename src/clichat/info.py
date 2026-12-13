@@ -460,9 +460,17 @@ def read_gguf_header_metadata(model_path: Path) -> Optional[Dict[str, Any]]:
                 if t_name.startswith(("blk.", "model.layers.", "transformer.h.")):
                     signals["has_llm"] = True
                 if (
-                    t_name.startswith(("model.diffusion_model.", "diffusion_model.", "unet."))
-                    or t_name.startswith(("input_blocks.", "middle_block.", "output_blocks."))
-                    or t_name.startswith(("double_blocks.", "single_blocks.", "joint_blocks."))
+                    t_name.startswith((
+                        "model.diffusion_model.",
+                        "diffusion_model.",
+                        "unet.",
+                        "input_blocks.",
+                        "middle_block.",
+                        "output_blocks.",
+                        "double_blocks.",
+                        "single_blocks.",
+                        "joint_blocks.",
+                    ))
                     or "nerf_final_layer_conv." in t_name
                     or "cap_embedder.0.weight" in t_name
                     or "double_stream_modulation_img." in t_name

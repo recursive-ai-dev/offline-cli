@@ -553,14 +553,23 @@ class ImageSession:
         return self.seed
 
     def set_threads(self, value: int) -> int:
-        if int(value) < 0:
+        if isinstance(value, bool) or int(value) < 0:
             raise ValueError("Threads must be 0 (auto) or positive")
         new_threads = int(value)
         if new_threads != self.threads:
+            old_threads = self.threads
             self.threads = new_threads
             if self.sd is not None:
                 self.close()
-                self._load_model()
+                try:
+                    self._load_model()
+                except Exception:
+                    self.threads = old_threads
+                    try:
+                        self._load_model()
+                    except Exception:
+                        self.sd = None
+                    raise
         return self.threads
 
     def set_clip_skip(self, value: int) -> int:
@@ -644,19 +653,52 @@ class ImageSession:
         eff_w = self.width if width is None else _validate_dimension(int(width), "width")
         eff_h = self.height if height is None else _validate_dimension(int(height), "height")
         eff_steps = self.steps if steps is None else int(steps)
-        if eff_steps < 1:
+        if isinstance(steps, bool) or eff_steps < 1:
             raise ValueError("steps must be a positive integer")
-        eff_cfg = self.cfg_scale if cfg_scale is None else float(cfg_scale)
-        eff_guidance = self.guidance if guidance is None else float(guidance)
-        eff_sampler = self.sample_method if sample_method is None else sample_method.strip().lower()
-        eff_sched = self.scheduler if scheduler is None else scheduler.strip().lower()
+        if cfg_scale is None:
+            eff_cfg = self.cfg_scale
+        else:
+            if not _is_finite_number(cfg_scale) or float(cfg_scale) < 0.0:
+                raise ValueError("cfg_scale must be a finite non-negative number")
+            eff_cfg = float(cfg_scale)
+        if guidance is None:
+            eff_guidance = self.guidance
+        else:
+            if not _is_finite_number(guidance) or float(guidance) < 0.0:
+                raise ValueError("guidance must be a finite non-negative number")
+            eff_guidance = float(guidance)
+        if sample_method is None:
+            eff_sampler = self.sample_method
+        else:
+            eff_sampler = sample_method.strip().lower()
+            if eff_sampler == "auto":
+                eff_sampler = "default"
+            if eff_sampler not in IMAGE_SAMPLERS:
+                raise ValueError(
+                    f"Unsupported sampler '{sample_method}'. Choose from: {', '.join(IMAGE_SAMPLERS)}"
+                )
+        if scheduler is None:
+            eff_sched = self.scheduler
+        else:
+            eff_sched = scheduler.strip().lower()
+            if eff_sched == "auto":
+                eff_sched = "default"
+            if eff_sched not in IMAGE_SCHEDULERS:
+                raise ValueError(
+                    f"Unsupported scheduler '{scheduler}'. Choose from: {', '.join(IMAGE_SCHEDULERS)}"
+                )
         eff_clip_skip = self.clip_skip if clip_skip is None else int(clip_skip)
         eff_batch = self.batch_count if batch_count is None else int(batch_count)
-        if eff_batch < 1:
+        if isinstance(batch_count, bool) or eff_batch < 1:
             raise ValueError("batch_count must be at least 1")
-        eff_strength = self.strength if strength is None else float(strength)
-        if not (0.0 <= eff_strength <= 1.0):
-            raise ValueError("strength must be in [0.0, 1.0]")
+        if strength is None:
+            eff_strength = self.strength
+        else:
+            if not _is_finite_number(strength) or not (0.0 <= float(strength) <= 1.0):
+                raise ValueError("strength must be in [0.0, 1.0]")
+            eff_strength = float(strength)
+        if not _is_finite_number(control_strength) or float(control_strength) < 0.0:
+            raise ValueError("control_strength must be a finite non-negative number")
 
         raw_seed = self.seed if seed is None else int(seed)
         actual_seed = raw_seed if raw_seed >= 0 else secrets.randbelow(2**31 - 1)

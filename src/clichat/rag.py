@@ -4,14 +4,17 @@ import array
 import math
 import os
 import re
+import secrets
 import sqlite3
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote as _url_quote
 
 from llama_cpp import Llama
 
+from ._atomic import _fsync_dir
 from ._llama_compat import (
     create_llama_instance,
     get_pooling_type_mean,
@@ -253,20 +256,23 @@ def _read_indexed_file_bytes(resolved_source: Path, fpath: Path) -> Optional[byt
     try:
         if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
             fd, _, _ = _open_sandbox_fd(resolved_source, rel, expect_dir=False)
+            fd_owned = True
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE_BYTES:
-                    os.close(fd)
                     return None
+                fd_owned = False
                 with os.fdopen(fd, "rb") as fh:
                     raw = fh.read(_MAX_FILE_BYTES + 1)
                 return raw if len(raw) <= _MAX_FILE_BYTES else None
             except BaseException:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
                 return None
+            finally:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         return fpath.read_bytes()
     except (OSError, PermissionError):
         return None
@@ -492,7 +498,7 @@ def build_index(
             vectors = [None] * len(chunk_rows)
             embedding_dim = None
 
-    tmp_db = db_path.with_suffix(".sqlite3.tmp")
+    tmp_db = db_path.with_name(f".{db_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     if tmp_db.exists():
         tmp_db.unlink()
 
@@ -549,6 +555,7 @@ def build_index(
         raise
     conn.close()
     os.replace(tmp_db, db_path)
+    _fsync_dir(db_path.parent)
 
     return {
         "name": index_name,
@@ -648,7 +655,8 @@ def query_index(
 
     # Open in read-only URI mode with fallback
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        uri_path = _url_quote(str(db_path), safe="/:\\")
+        conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=5.0)
     except sqlite3.Error:
         conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
@@ -789,11 +797,10 @@ def query_index(
             if cid in vec_ranks:
                 score += (1.2 / (rrf_k + vec_ranks[cid])) + (0.02 * vec_sims.get(cid, 0.0))
             if term_set:
-                haystack_tokens = set(
-                    _FTS_WORD_RE.findall(f"{item['rel_path']}\n{item['content']}".lower())
-                )
+                haystack_raw = f"{item['rel_path']}\n{item['content']}"
+                haystack_tokens = set(_FTS_WORD_RE.findall(haystack_raw.lower()))
                 # Also match subword tokens inside CamelCase/snake_case identifiers.
-                haystack_sub = set(_extract_query_terms(f"{item['rel_path']}\n{item['content']}"))
+                haystack_sub = set(_extract_query_terms(haystack_raw))
                 matched = len(term_set & (haystack_tokens | haystack_sub))
                 coverage = matched / len(term_set)
                 score += 0.025 * coverage

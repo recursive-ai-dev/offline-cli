@@ -63,6 +63,7 @@ def _send_chat_message(session: ChatSession, raw_text: str) -> None:
         session.pending_attachments.clear()
 
     msg_count_before = len(session.messages)
+    turns_before = getattr(session, "total_turns", 0)
     if getattr(session, "tools_enabled", False):
         _cli.console.print("\n[bold green]Assistant[/bold green]")
         try:
@@ -88,7 +89,15 @@ def _send_chat_message(session: ChatSession, raw_text: str) -> None:
     else:
         _stream_response(session, session.stream_chat(final_text, rag_query=raw_text))
     # Restore queued attachments if turn failed/overflowed before anything committed.
-    if pending_before and len(session.messages) <= msg_count_before and hasattr(session, "pending_attachments"):
+    # Checking total_turns avoids falsely restoring attachments when ctx_policy=trim/compact
+    # shrank session.messages during a successful turn.
+    turns_after = getattr(session, "total_turns", 0)
+    turn_committed = (
+        isinstance(turns_before, int)
+        and isinstance(turns_after, int)
+        and turns_after > turns_before
+    ) or (len(session.messages) > msg_count_before)
+    if pending_before and not turn_committed and hasattr(session, "pending_attachments"):
         session.pending_attachments = pending_before
 
 

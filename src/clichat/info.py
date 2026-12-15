@@ -1088,8 +1088,16 @@ def extract_model_info(
     }
 
 
+_GGUF_KIND_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+
+
 def probe_gguf_kind(model_path: Path) -> Dict[str, Any]:
-    """Fast pure-Python GGUF kind check (text/image/audio) without loading llama.cpp."""
+    """Fast pure-Python GGUF kind check (text/image/audio) without loading llama.cpp.
+
+    Results are cached per ``(path, mtime_ns, size)`` so repeated checks across
+    model listing, filtering, and TUI pickers avoid re-parsing GGUF headers while
+    invalidating automatically if a file changes on disk.
+    """
     default: Dict[str, Any] = {
         "model_kind": "text",
         "image_arch": None,
@@ -1097,16 +1105,35 @@ def probe_gguf_kind(model_path: Path) -> Dict[str, Any]:
         "is_standalone_diffusion": False,
         "is_image_companion": False,
     }
+    cache_key: Optional[Tuple[str, int, int]] = None
+    try:
+        st = model_path.stat()
+        cache_key = (str(model_path.resolve()), st.st_mtime_ns, st.st_size)
+        cached = _GGUF_KIND_CACHE.get(cache_key)
+        if cached is not None:
+            return {**cached, "image_components": list(cached["image_components"])}
+    except OSError:
+        return default
+
     header_meta = read_gguf_header_metadata(model_path)
     if not header_meta:
-        return default
-    return {
-        "model_kind": str(header_meta.get("model_kind") or "text"),
-        "image_arch": header_meta.get("image_arch"),
-        "image_components": list(header_meta.get("image_components") or []),
-        "is_standalone_diffusion": bool(header_meta.get("is_standalone_diffusion", False)),
-        "is_image_companion": bool(header_meta.get("is_image_companion", False)),
-    }
+        result = default
+    else:
+        result = {
+            "model_kind": str(header_meta.get("model_kind") or "text"),
+            "image_arch": header_meta.get("image_arch"),
+            "image_components": list(header_meta.get("image_components") or []),
+            "is_standalone_diffusion": bool(header_meta.get("is_standalone_diffusion", False)),
+            "is_image_companion": bool(header_meta.get("is_image_companion", False)),
+        }
+    if cache_key is not None:
+        if len(_GGUF_KIND_CACHE) >= 128:
+            _GGUF_KIND_CACHE.clear()
+        _GGUF_KIND_CACHE[cache_key] = {
+            **result,
+            "image_components": list(result["image_components"]),
+        }
+    return result
 
 
 def inspect_gguf(

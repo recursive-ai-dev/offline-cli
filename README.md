@@ -31,7 +31,13 @@ pipx install -e .
 Or use the bundled updater script — creates/updates `.venv`, pulls the repo,
 optionally rebuilds `llama-cpp-python`/`stable-diffusion-cpp-python` from source
 with native CPU flags, installs clichat editable (+ dev extras), regenerates
-shell completions, and prints a health report:
+shell completions, symlinks `.venv/bin/clichat` into `~/.local/bin/clichat` (so
+bare `clichat` works in a fresh shell; `~/.local/bin` must be on your `PATH`),
+and prints a health report. On an already-installed airgapped machine (e.g.
+booted from the USB stick) `./install.sh --no-pull --skip-native` re-runs fully
+offline — pip-upgrade failures are non-fatal and the editable reinstall uses
+the venv’s local build deps — and `./update-paths.sh` from the host is how the
+stick copies normally receive new code:
 
 ```bash
 ./install.sh            # update everything (clichat only)
@@ -86,7 +92,7 @@ clichat tui 2 --ctx 8192            # Launch TUI with a specific model & context
 clichat code --auto-approve         # Alias with auto-accepted file tools (run_command still prompts)
 ```
 
-TUI shortcuts: `Ctrl+M` switch model, `Ctrl+B` sidebar, `Ctrl+A` auto-accept file tools, `Ctrl+T` thinking blocks, `Ctrl+C` stop/exit, `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline. Typing `/` in the composer opens slash-command suggestions (↑/↓ + Tab/Enter to complete, Esc to dismiss). The TUI autosaves the session after every turn to `~/.local/share/clichat/tui/<workspace>.json` (override with `CLICHAT_TUI_SESSION_DIR`); `/resume` reopens those snapshots in a picker (file-change undo history is not restored across sessions). TUI commands: `/help`, `/model`, `/auto`, `/think`, `/sidebar`, `/compact`, `/clear`, `/undo`, `/diff`, `/resume`, `/exit`.
+TUI shortcuts: `Ctrl+M` switch model, `Ctrl+B` sidebar, `Ctrl+A` auto-accept file tools, `Ctrl+T` thinking blocks, `Ctrl+C` stop/exit, `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline. The layout adapts automatically to narrow terminals (hiding the sidebar below 80 columns and tiering its width at 80/110/150 columns; manual `Ctrl+B` toggles stick across resizes). Typing `/` in the composer opens slash-command suggestions (↑/↓ + Tab/Enter to complete, Esc to dismiss). The TUI autosaves the session after every turn to `~/.local/share/clichat/tui/<workspace>.json` (override with `CLICHAT_TUI_SESSION_DIR`); `/resume` reopens those snapshots in a picker (file-change undo history is not restored across sessions). TUI commands: `/help`, `/model`, `/auto`, `/think`, `/sidebar`, `/compact`, `/clear`, `/undo`, `/diff`, `/resume`, `/exit`.
 
 ### 4. Start classic inline REPL (`chat`)
 
@@ -233,7 +239,7 @@ clichat imagine "neon cyberpunk street" -m flux-Q4_K.gguf \
   --vae ae.safetensors --clip-l clip_l.safetensors --t5xxl t5xxl.gguf
 ```
 
-Image mode interactive commands: `/neg`, `/size <WxH>`, `/steps`, `/cfg`, `/sampler`, `/scheduler`, `/seed`, `/output`, `/set`, `/params`, `/history`, `/regen`, `/info`, `/model` (supports switching between LLM and image GGUFs mid-session), `/exit`.
+Image mode interactive commands: `/neg`, `/size <WxH>`, `/steps`, `/cfg`, `/sampler`, `/scheduler`, `/seed`, `/output`, `/set`, `/params`, `/history`, `/regen`, `/info`, `/model` (supports switching between LLM and image GGUFs mid-session), `/exit`. Generation reports per-step sampling and VAE decode progress (using a live progress bar on interactive terminals and line-by-line step output on non-interactive or dumb terminals).
 
 ## Options
 

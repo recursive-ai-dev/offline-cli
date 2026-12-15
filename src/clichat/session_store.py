@@ -508,13 +508,23 @@ class SessionStoreMixin:
             lines.append(f"- Character Prompt: {self.char_prompt}")
         lines.append("")
 
-        for msg in self.messages:
-            role = msg.get("role", "unknown").capitalize()
-            content = msg.get("content", "")
-            lines.append(f"## {role}")
-            lines.append("")
-            lines.append(content)
-            lines.append("")
+        def _append_md_messages(msgs: List[dict]) -> None:
+            for msg in msgs:
+                role = msg.get("role", "unknown").capitalize()
+                content = str(msg.get("content") or "")
+                tool_calls = msg.get("tool_calls")
+                if tool_calls:
+                    rendered = json.dumps(tool_calls, indent=2, ensure_ascii=False, default=str)
+                    call_block = f"```json\n{rendered}\n```"
+                    content = f"{content}\n\n{call_block}" if content else call_block
+                if msg.get("role") == "tool" and msg.get("name"):
+                    role = f"Tool ({msg['name']})"
+                lines.append(f"## {role}")
+                lines.append("")
+                lines.append(content)
+                lines.append("")
+
+        _append_md_messages(self.messages)
 
         if include_branches:
             self._sync_active_branch()
@@ -526,13 +536,7 @@ class SessionStoreMixin:
                 parent = branch.get("parent")
                 lines.append(f"- Parent: {parent or '(none)'}")
                 lines.append("")
-                for msg in branch.get("messages", []):
-                    role = msg.get("role", "unknown").capitalize()
-                    content = msg.get("content", "")
-                    lines.append(f"## {role}")
-                    lines.append("")
-                    lines.append(content)
-                    lines.append("")
+                _append_md_messages(branch.get("messages", []))
         return "\n".join(lines)
 
     def save_session(self, path: Path, *, backup: Optional[bool] = None) -> None:

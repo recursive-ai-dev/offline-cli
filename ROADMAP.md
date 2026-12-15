@@ -296,6 +296,17 @@ Both loops previously discarded intra-turn `assistant(tool_calls)`/`tool` exchan
 - [x] **Exchange-aware turn helpers**: `_drop_oldest_turn`, `undo_turns`, and `regenerate_last` consume whole tool turns (never orphaning tool results); `prepare_edit` rejects tool-call/tool messages with a pointer to the user prompt and excludes tombstones from replay; `compact_history` renders `tool_calls` in summaries and never keeps an orphaned mid-turn tail.
 - [x] Tests: `tests/test_tool_transcript_persistence.py` (9 tests: extractor caps/drops, chat + agent multiturn visibility, save/load round-trip, undo/regen/edit/trim with exchanges).
 
+#### H7. Production Polish, Logic-Chain Hardening & Packaging Pass (done, 2026-12-14)
+
+Full top-to-bottom + recursive audit across CLI/TUI, chat/context/templates, agent/tool loops, parsers, RAG, image generation, and packaging:
+
+- [x] **Inference & template efficiency** (`chat_templates.py`, `chat.py`, `info.py`): cached compiled `Jinja2ChatFormatter` (~480x faster repeated token counts on embedded GGUF templates) and special tokens per loaded model (cleared on reload/close alongside `_msg_token_cache`); cached `probe_gguf_kind()` by `(path, mtime_ns, size)`.
+- [x] **Context & persistence robustness** (`context_window.py`, `chat.py`, `session_store.py`, `session.py`, `terminal.py`, `cli_slash_chat.py`, `cli_slash_session.py`): multi-turn-safe `_trim_tool_loop_context` (trims prior turns whole before current turn's prompt, with last-resort tombstone removal before overflow and tagged `_clichat_turn_start` for exact retained-transcript slicing); `compact_history` folds orphaned tail messages into the summary instead of dropping them; lossless `regenerate_last` rollback across persisted tool turns; `to_markdown` renders tool calls/results; hidden dotfiles (`.recovery.json`) excluded from listings and completions; attachment restoration tracks `total_turns` so trimmed successful turns never re-inject attachments.
+- [x] **Parser, loop-detector & sandbox hardening** (`parsers.py`, `tools.py`, `agent_tools.py`, `tool_loop.py`, `agent_runner.py`): fixed split `<|channel>thought` + `\n` streaming boundary, CRLF Qwen XML params, Gemma 4 `<|"|>` nested delimiters & JSON escapes, whitespace-anchored JSON tool scanning, full-cycle verification in `ToolLoopDetector` with immediate post-round cycle checks, pre-compiled single-pass control-token sanitizer (including Gemma `<start_of_turn>`/`<end_of_turn>`/`<tool_call|>`), pre-write `.git` canonical-path guard on `sandbox_mutate_text_file`, pure-Python `.git/HEAD` branch lookup, surrogate-safe outcome hashing, and non-leaking `_final_summary` + accurate multi-tool `halt_reason`.
+- [x] **TUI, CLI & image generation polish** (`main.py`, `tui.py`, `cli_helpers.py`, `image_gen.py`, `rag.py`): responsive TUI layout for narrow terminals; event-driven `AssistantTurnCard` markdown drain (zero idle polling); `_launch_tui` validates `--workspace` & model kind and propagates real model-load errors to the TUI transcript without corrupting alt-screen; fixed `--char @profile` card lookup bug; smooth per-step + decode image progress with dumb/non-interactive terminal fallback; per-call override validation and `set_threads` rollback in `ImageSession`; PID/nonce atomic temp DBs, directory fsync, FD-ownership fix, and URI path quoting in `rag.py`.
+- [x] **Packaging & release hygiene** (`pyproject.toml`, `install.sh`, `update-paths.sh`, `.gitignore`): migrated `pyproject.toml` to PEP 639 (`license = "MIT"`, `license-files = ["LICENSE"]`, `setuptools>=77.0.3`, classifiers/URLs) for zero-warning wheel builds ahead of setuptools' 2027-02-18 cutoff; aligned `install.sh` offline build-deps check and PATH symlink; fixed `update-paths.sh` top-level freshness check & quoted backup pruning.
+- [x] Tests: `tests/test_polish_pass.py`, `tests/test_image_step_progress.py`, `tests/test_tui_layout.py` — 213 tests total, 0 ruff warnings, clean wheel build.
+
 ---
 
 ## 3. Additional Improvement Opportunities Found During Audit
@@ -327,9 +338,9 @@ Both loops previously discarded intra-turn `assistant(tool_calls)`/`tool` exchan
 ---
 
 ## 4. Verification Checklist
-- [x] Run `.venv/bin/pytest -q` — all 123 tests (95 baseline + new security, concurrency, parser, RAG, loop-detection, and TUI regression tests) pass with zero warnings/regressions.
-- [ ] Verify every module under `src/clichat/` is cohesive and under ~1,100 lines (`wc -l src/clichat/*.py`). (Still over: `main.py` 1,626, `tools.py` 1,317, `info.py` 1,185, `tui.py` 1,174, `chat.py` 1,159, `cli_slash_chat.py` 1,142.)
-- [x] Verify CLI entry points (`clichat --version`, `clichat --help`, `clichat list`, `clichat config --path`) and monkeypatch targets (`clichat.main.*`, `clichat.chat.*`) remain 100% intact (entry points verified live; monkeypatch targets exercised by the test suite).
+- [x] Run `.venv/bin/pytest -q` — all 213 tests pass with zero warnings/regressions, `ruff check src tests` reports 0 errors, `pip check` passes, and `pip wheel --no-deps --no-build-isolation .` builds cleanly with zero warnings.
+- [ ] Verify every module under `src/clichat/` is cohesive and under ~1,100 lines (`wc -l src/clichat/*.py`). (Remaining large modules: `tui.py`, `main.py`, `tools.py`, `chat.py`, `info.py`, `cli_slash_chat.py`, `cli_helpers.py`, `parsers.py`.)
+- [x] Verify CLI entry points (`clichat --version`, `clichat --help`, `clichat list`, `clichat info`, `clichat config --path`) and monkeypatch targets (`clichat.main.*`, `clichat.chat.*`) remain 100% intact (entry points verified live; monkeypatch targets exercised by the test suite).
 
 ### Feature & Workflow Proposals (from TODO2.md, TODO3.md, TODO4.md)
 
@@ -512,9 +523,9 @@ The key architectural point: **don't put agent state in `ChatSession`**. Keep it
 - [ ] **RAG & Local Retrieval (`rag.py`, 27 KB):**
   - [ ] Benchmark chunking, embedding/lexical indexing, and context injection latency on large local repositories.
   - [ ] Enforce strict file-size, binary-file, and path-traversal guards during directory ingestion.
-- [ ] **Agent Loop & Output Parsing (`agent_runner.py`, `parsers.py`):**
-  - [ ] Harden `parsers.py` (23 KB) against malformed tool-call JSON/XML blocks, partial streaming tags, and reasoning-token leakage.
-  - [ ] Add iteration caps, loop-detection heuristics, and deterministic error recovery in `agent_runner.py`.
+- [x] **Agent Loop & Output Parsing (`agent_runner.py`, `parsers.py`):**
+  - [x] Harden `parsers.py` against malformed tool-call JSON/XML blocks, partial streaming tags, and reasoning-token leakage.
+  - [x] Add iteration caps, loop-detection heuristics, and deterministic error recovery in `agent_runner.py`.
 - [ ] **Local Image Generation (`image_gen.py`, 29 KB):**
   - [ ] Verify VRAM/RAM offloading and model teardown so image generation does not starve active LLM context memory.
 

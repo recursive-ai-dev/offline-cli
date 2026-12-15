@@ -4,7 +4,6 @@ import ast
 import collections
 import errno
 import fnmatch
-import json
 import math
 import operator
 import os
@@ -93,10 +92,6 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
 ]
 
 TOOL_NAMES = {item["function"]["name"] for item in TOOL_SCHEMAS}
-
-_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
-_FENCED_TOOL_RE = re.compile(r"```(?:tool_call|json)\s*(\{.*?\})\s*```", re.DOTALL)
-_PYTHON_TAG_RE = re.compile(r"<\|python_tag\|>\s*(\{.*\})", re.DOTALL)
 
 _MATH_BINARY_OPS = {
     ast.Add: operator.add,
@@ -567,6 +562,7 @@ def sandbox_mutate_text_file(
     *,
     create_dirs: bool = True,
     max_read_bytes: int = _MAX_READ_FILE_BYTES,
+    check_canonical_rel: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, Optional[str], str, Path, str]:
     """
     Atomically read, transform, and replace a file inside ``root`` pinned to one ``parent_fd``.
@@ -582,6 +578,8 @@ def sandbox_mutate_text_file(
         target = _resolve_sandbox_path(root, rel_path)
         resolved_root = root.expanduser().resolve()
         canon_rel = str(target.relative_to(resolved_root))
+        if check_canonical_rel is not None:
+            check_canonical_rel(canon_rel)
         existed = target.exists()
         if existed and target.is_dir():
             raise IsADirectoryError(f"Not a file: {rel_path}")
@@ -597,6 +595,8 @@ def sandbox_mutate_text_file(
     )
     tmp_name: Optional[str] = None
     try:
+        if check_canonical_rel is not None:
+            check_canonical_rel(verified_rel)
         existed, old_content = _read_leaf_from_parent_fd(
             parent_fd, leaf_name, rel_path, max_bytes=max_read_bytes
         )
@@ -1153,29 +1153,35 @@ def build_tool_fallback_instructions() -> str:
 _UNTRUSTED_CONTROL_TOKENS: Tuple[str, ...] = (
     "<|im_start|>", "<|im_end|>", "<|eot_id|>", "<|start_header_id|>",
     "<|end_header_id|>", "<|turn>", "<turn|>", "<|start_of_turn>",
-    "<|end_of_turn|>", "</s>", "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>",
+    "<|end_of_turn|>", "<start_of_turn>", "<end_of_turn>",
+    "</s>", "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>",
     "&lt;|system|&gt;", "&lt;|user|&gt;", "&lt;|assistant|&gt;",
     "<|system|>", "<|user|>", "<|assistant|>",
     "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
-    "<|endoftext|>", "<|python_tag|>", "<|tool_call>", "<|tool_call|>",
+    "<|endoftext|>", "<|python_tag|>", "<|tool_call>", "<tool_call|>", "<|tool_call|>",
     "```", "```tool_call", "```json",
 )
 
 _ZERO_WIDTH = "\u200b"
+_UNTRUSTED_CONTROL_TOKEN_RE = re.compile(
+    "|".join(
+        re.escape(tok)
+        for tok in sorted(set(_UNTRUSTED_CONTROL_TOKENS), key=len, reverse=True)
+        if tok
+    )
+)
 
 
 def sanitize_untrusted_tool_output(text: str) -> str:
     """Neutralize chat-template control/breakout tokens in untrusted tool output.
 
-    Inserts a zero-width separator in place of each control token so tokenizers
-    and parsers cannot treat file data as role boundaries or tool invocations.
+    Inserts a zero-width separator in place of each control token in a single
+    precompiled regex pass so tokenizers and parsers cannot treat file data as
+    role boundaries or tool invocations.
     """
     if not text:
         return text
-    for tok in sorted(set(_UNTRUSTED_CONTROL_TOKENS), key=len, reverse=True):
-        if tok and tok in text:
-            text = text.replace(tok, _ZERO_WIDTH)
-    return text
+    return _UNTRUSTED_CONTROL_TOKEN_RE.sub(_ZERO_WIDTH, text)
 
 
 def format_nonce_tool_envelope(
@@ -1197,26 +1203,6 @@ def format_nonce_tool_envelope(
             f"<tool_data_{nonce}>\n{safe}\n</tool_data_{nonce}>"
         )
     return "\n".join(blocks)
-
-
-def _normalize_tool_call_obj(raw: Any, idx: int) -> Optional[Dict[str, Any]]:
-    """Normalize a parsed JSON dict into {id, name, arguments} if valid."""
-    if not isinstance(raw, dict):
-        return None
-    name = raw.get("name") or raw.get("tool")
-    if not isinstance(name, str) or name.strip() not in TOOL_NAMES:
-        return None
-    args = raw.get("arguments")
-    if args is None and isinstance(raw.get("params"), dict):
-        args = raw["params"]
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except Exception:
-            args = {}
-    if not isinstance(args, dict):
-        args = {}
-    return {"id": f"call_{idx}", "name": name.strip(), "arguments": args}
 
 
 def parse_tool_calls_from_text(

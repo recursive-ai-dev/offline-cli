@@ -91,13 +91,23 @@ class ChatTemplateMixin:
             template = self._resolve_chat_template(metadata)
             if template:
                 bos_token, eos_token = self._get_special_tokens()
+                fmt_cache = getattr(self, "_jinja_formatter_cache", None)
+                if fmt_cache is None:
+                    fmt_cache = {}
+                    self._jinja_formatter_cache = fmt_cache
+                elif len(fmt_cache) > 16:
+                    fmt_cache.clear()
+                fmt_key = (template, bos_token, eos_token)
                 try:
-                    formatter = Jinja2ChatFormatter(
-                        template=template,
-                        eos_token=eos_token,
-                        bos_token=bos_token,
-                        add_generation_prompt=True,
-                    )
+                    formatter = fmt_cache.get(fmt_key)
+                    if formatter is None:
+                        formatter = Jinja2ChatFormatter(
+                            template=template,
+                            eos_token=eos_token,
+                            bos_token=bos_token,
+                            add_generation_prompt=True,
+                        )
+                        fmt_cache[fmt_key] = formatter
                     res = formatter(messages=messages)
                     return res.prompt, True, None
                 except Exception as exc:

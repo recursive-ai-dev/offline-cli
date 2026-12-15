@@ -301,7 +301,9 @@ def complete_candidates(
         if any(marker in text for marker in ("/", "\\", "~")):
             return _complete_filesystem_paths(text)
         if session_dir is not None and session_dir.exists():
-            stems = sorted(p.stem for p in session_dir.glob("*.json"))
+            stems = sorted(
+                p.stem for p in session_dir.glob("*.json") if not p.name.startswith(".")
+            )
             return [s for s in stems if s.startswith(text)]
         return []
 

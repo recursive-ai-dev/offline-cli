@@ -155,14 +155,6 @@ def get_model_manager(model_dir: Optional[Path] = None) -> ModelManager:
     return ModelManager(model_dir if model_dir is not None else MODEL_DIR)
 
 
-_CLI_PARAM_NAMES = {
-    "temperature": "temp",
-    "show_speed": "speed",
-    "rag_index": "index",
-    "rag_embed_model": "embed_model",
-}
-
-
 @app.command("list")
 def list_models(
     ctx: typer.Context,
@@ -434,8 +426,12 @@ def bench_command(
     target_paths: List[Path] = []
     if all_models:
         discovered = manager.list_models()
-        target_paths = [p for p in discovered if _is_text_llm_model(p)]
-        skipped = [p.name for p in discovered if not _is_text_llm_model(p)]
+        skipped: List[str] = []
+        for p in discovered:
+            if _is_text_llm_model(p):
+                target_paths.append(p)
+            else:
+                skipped.append(p.name)
         if skipped:
             err_console.print(
                 f"[dim]Skipping non-LLM GGUF(s): {escape(', '.join(skipped))}[/dim]"
@@ -1516,27 +1512,69 @@ def _launch_tui(
         },
         diag=console,
     )
+    cfg_defaults = config.get("defaults", {})
+    if "ctx_policy" not in cfg_defaults:
+        resolved["ctx_policy"] = "compact"
+    if "temperature" not in cfg_defaults and not cfg_defaults.get("preset"):
+        resolved["temperature"] = 0.6
+
     effective_dir = _resolve_model_dir(model_dir, ctx, config)
     manager = get_model_manager(effective_dir)
     ws_root = (workspace or Path.cwd()).expanduser().resolve()
+    if not ws_root.exists() or not ws_root.is_dir():
+        console.print(f"[red]Workspace directory not found:[/red] {escape(str(ws_root))}")
+        raise typer.Exit(1)
 
     initial_path: Optional[Path] = None
     model_selector = model if model is not None else resolved.get("model")
     if model_selector is not None:
         try:
-            initial_path = manager.resolve_model(str(model_selector))
+            cand = manager.resolve_model(str(model_selector))
         except (ValueError, FileNotFoundError) as exc:
             console.print(f"[red]{escape(str(exc))}[/red]")
             raise typer.Exit(1)
+        cand_kind = probe_gguf_kind(cand).get("model_kind")
+        if cand_kind != "text":
+            if model is not None:
+                console.print(
+                    f"[red]'{escape(cand.name)}' is a {escape(str(cand_kind))} GGUF; "
+                    "TUI requires a text LLM model.[/red]"
+                )
+                raise typer.Exit(1)
+        else:
+            initial_path = cand
 
     def _session_factory(target_path: Path) -> ChatSession:
-        return _build_session_from_settings(
-            model_path=target_path,
-            settings=resolved,
+        # Construct ChatSession directly (rather than _build_session_from_settings)
+        # so failures on the TUI worker thread propagate their real error message
+        # into the transcript instead of printing to stderr behind alt-screen or
+        # turning into an empty typer.Exit(1).
+        session = ChatSession(
+            model_path=str(target_path),
+            ctx_size=resolved["ctx_size"],
+            threads=resolved["threads"],
+            temperature=resolved["temperature"],
+            top_p=resolved["top_p"],
+            top_k=resolved["top_k"],
+            min_p=resolved["min_p"],
+            repeat_penalty=resolved["repeat_penalty"],
+            max_tokens=resolved["max_tokens"],
+            seed=resolved["seed"],
+            system_prompt=resolved["system"],
             char_prompt=None,
-            flash_attn_override=flash_attn_override,
-            diag=err_console,
+            chat_format=resolved["chat_format"],
+            threads_batch=resolved["threads_batch"],
+            batch_size=resolved["batch_size"],
+            ubatch_size=resolved["ubatch_size"],
+            mlock=resolved["mlock"],
+            flash_attn=flash_attn_override,
+            numa=resolved["numa"],
+            kv_type=resolved["kv_type"],
+            ctx_policy=resolved["ctx_policy"],
+            markdown=resolved["markdown"],
         )
+        session.ctx_warn_pct = int(resolved.get("ctx_warn_pct", 85))
+        return session
 
     tui_app = ClichatTUI(
         manager=manager,

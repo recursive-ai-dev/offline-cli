@@ -102,13 +102,15 @@ class ToolLoopMixin:
         tmpl = self._resolve_chat_template(metadata) if isinstance(metadata, dict) else None
         opens_thinking = template_opens_thinking(tmpl)
 
-        # Persisted-transcript slice starts right after the working prompt's
-        # last user message; intra-turn trimming may insert a tombstone
-        # there, which the extractor drops, so the index stays valid.
-        transcript_start = next(
-            (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
-            len(convo),
+        # Mark the current turn's user prompt so transcript_start stays exact
+        # even if _trim_tool_loop_context drops earlier turns from convo.
+        turn_user_idx = next(
+            (i for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
+            None,
         )
+        if turn_user_idx is not None:
+            convo[turn_user_idx] = {**convo[turn_user_idx], "_clichat_turn_start": True}
+        initial_convo_len = len(convo)
 
         t_start = time.perf_counter()
         deadline = t_start + time_budget_s if time_budget_s else None
@@ -276,7 +278,9 @@ class ToolLoopMixin:
 
                 # Record call for loop detection (H4a)
                 call_sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
-                outcome_hash = hashlib.md5(output.encode()).hexdigest()[:16]
+                outcome_hash = hashlib.md5(
+                    output.encode("utf-8", errors="replace")
+                ).hexdigest()[:16]
                 round_call_sigs.append(call_sig)
                 loop_detector.record_call(call_sig, outcome_hash)
 
@@ -300,9 +304,29 @@ class ToolLoopMixin:
                     "content": sanitize_untrusted_tool_output(output),
                 })
 
-            # Record round signature for cycle detection
+            # Record round signature for multi-step cycle detection (period=2/3)
             if round_call_sigs:
                 loop_detector.record_round(tuple(round_call_sigs))
+                if halt_reason is None:
+                    if loop_detector.check_circuit_breaker():
+                        if convo and convo[-1].get("role") == "tool":
+                            convo[-1]["content"] = (
+                                f"{convo[-1]['content']}\n\n"
+                                "[Loop detected: circuit breaker triggered. "
+                                "Stopping tool execution and summarizing progress.]"
+                            )
+                        halt_reason = "loop_detected"
+                    else:
+                        round_warning = loop_detector.check_warning()
+                        if (
+                            round_warning
+                            and convo
+                            and convo[-1].get("role") == "tool"
+                            and "[Loop warning:" not in str(convo[-1].get("content", ""))
+                        ):
+                            convo[-1]["content"] = (
+                                f"{convo[-1]['content']}\n\n{round_warning}"
+                            )
 
             if halt_reason is not None:
                 break
@@ -311,7 +335,7 @@ class ToolLoopMixin:
             not final_text
             and not overflowed
             and not (cancel_event is not None and cancel_event.is_set())
-            and len(convo) > len(working_messages)
+            and (len(convo) > initial_convo_len or halt_reason is not None)
         ):
             # Finalize cleanly without tools if max_rounds/halt ended on tool output.
             convo.append({
@@ -348,12 +372,21 @@ class ToolLoopMixin:
                 collected_final = collect_streamed_tool_response(
                     raw_final,
                     initial_in_thinking=opens_thinking,
+                    on_thinking_delta=on_thinking_delta,
+                    on_content_delta=on_content_delta,
                     cancel_event=cancel_event,
                     allowed_tool_names=TOOL_NAMES,
                 )
                 final_text = collected_final.visible.strip()
 
         if transcript_out is not None:
+            transcript_start = next(
+                (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("_clichat_turn_start")),
+                next(
+                    (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
+                    len(convo),
+                ),
+            )
             transcript_out.extend(
                 extract_retained_tool_transcript(
                     convo,

@@ -87,10 +87,9 @@ def _handle_edit(session: ChatSession, args: str) -> None:
         return
 
     if mode == "regenerate":
-        before_count = len(session.messages)
         _stream_response(session, session._stream_current_messages(pop_user_on_empty_error=False))
         # Restore history if regeneration failed to produce a reply.
-        if len(session.messages) == before_count and session.messages[-1].get("role") == "user":
+        if not session.messages or session.messages[-1].get("role") == "user":
             session.messages = plan["rollback_messages"]
             session._sync_active_branch()
             return

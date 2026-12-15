@@ -197,9 +197,16 @@ backup_target() {
         $SUDO chown "$src_uid:$(stat -c %g "$SOURCE_DIR")" "$bdir" "$outfile" 2>/dev/null || true
     fi
     # Keep only the newest $KEEP_BACKUPS.
-    local old
+    local old _old_file
     old="$(ls -t "$bdir"/src-*.tar.gz 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) || true)"
-    [ -n "$old" ] && rm -f $old 2>/dev/null || true
+    if [ -n "$old" ]; then
+        while IFS= read -r _old_file; do
+            [ -n "$_old_file" ] || continue
+            rm -f "$_old_file" 2>/dev/null \
+                || { [ -n "$SUDO" ] && $SUDO rm -f "$_old_file" 2>/dev/null; } \
+                || true
+        done <<< "$old"
+    fi
     say "  backup: $outfile"
 }
 
@@ -251,13 +258,12 @@ apply_target() {
     # a target whose src/ is already synced never receives them (e.g. the
     # home clone on its first run after update-paths.sh was introduced).
     local files_current=1 _f
-    for _f in update-paths.sh README.md; do
+    for _f in pyproject.toml README.md LICENSE install.sh update-paths.sh; do
         if [ -f "$SOURCE_DIR/$_f" ]; then
             cmp -s "$SOURCE_DIR/$_f" "$target/$_f" 2>/dev/null || files_current=0
         fi
     done
-    if ! src_differs "$target" && [ "$files_current" = 1 ] \
-        && cmp -s "$SOURCE_DIR/pyproject.toml" "$target/pyproject.toml" 2>/dev/null; then
+    if ! src_differs "$target" && [ "$files_current" = 1 ]; then
         say "  CURRENT — nothing to do"
         return 0
     fi

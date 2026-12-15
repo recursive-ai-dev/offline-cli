@@ -83,6 +83,21 @@ def tui_workspace_slug(workspace_root: Path) -> str:
 # the user can type the argument straight away (e.g. "/model <name>").
 SLASH_COMMANDS_WITH_ARGS = {"/model"}
 
+# Responsive layout thresholds (in terminal cells). The guest VGA terminal
+# can be much narrower than a desktop terminal, where the fixed 34-wide
+# sidebar used to squeeze the transcript to a few dozen columns.
+SIDEBAR_AUTO_HIDE_WIDTH = 80
+NARROW_LAYOUT_WIDTH = 80
+
+
+def _sidebar_width_for_screen_width(width: int) -> int:
+    """Sidebar width tier for a terminal ``width`` cells wide."""
+    if width < 110:
+        return 24
+    if width < 150:
+        return 30
+    return 34
+
 
 def slash_suggestions(text: str) -> List[Tuple[str, str]]:
     """Return ``(command, description)`` suggestions for partial slash input.
@@ -234,7 +249,10 @@ class ModelSelectModal(ModalScreen[Optional[Path]]):
             yield Label("Select Local GGUF Model", id="model-modal-title")
             items: List[ListItem] = []
             for idx, m in enumerate(self.models, 1):
-                size_gb = m.stat().st_size / (1024**3)
+                try:
+                    size_gb = m.stat().st_size / (1024**3)
+                except OSError:
+                    size_gb = 0.0
                 kind_info = probe_gguf_kind(m)
                 kind = kind_info.get("model_kind", "text")
                 badge = ""
@@ -436,10 +454,11 @@ class AssistantTurnCard(Vertical):
         self._md_stream: Any = None
         self._t_start = time.perf_counter()
 
-        # Serialized markdown drain loop (H2)
+        # Serialized markdown drain loop (H2), event-driven (no idle polling)
         self._pending_md_chunks: List[str] = []
         self._stream_closing = False
         self._drain_task: Optional[asyncio.Task] = None
+        self._md_wake: Optional[asyncio.Event] = None
 
     def compose(self) -> ComposeResult:
         self._header_widget = Static(Text(f"Assistant · {self._model_label}"), classes="turn-header")
@@ -471,38 +490,43 @@ class AssistantTurnCard(Vertical):
         if self._md_widget is not None:
             if self._md_stream is None:
                 self._md_stream = Markdown.get_stream(self._md_widget)
+            if self._md_wake is None:
+                self._md_wake = asyncio.Event()
             # Queue delta for serialized drain loop
             self._pending_md_chunks.append(delta)
+            self._md_wake.set()
             if self._drain_task is None or self._drain_task.done():
                 self._drain_task = asyncio.create_task(self._drain_md_loop())
 
     async def _drain_md_loop(self) -> None:
-        """Serialized async drain loop for markdown chunks."""
+        """Event-driven serialized async drain loop for markdown chunks."""
+        wake = self._md_wake
+        if wake is None:
+            wake = asyncio.Event()
+            self._md_wake = wake
         try:
             while True:
-                # Wait for chunks or stream closing
-                while self._pending_md_chunks and not self._stream_closing:
-                    # Coalesce all pending chunks
+                wake.clear()
+                while self._pending_md_chunks:
+                    # Coalesce all pending chunks into a single write
                     chunk = "".join(self._pending_md_chunks)
                     self._pending_md_chunks.clear()
                     if self._md_stream is not None and self.is_mounted:
-                        transcript = self.app.query_one("#transcript", VerticalScroll)
-                        was_near_bottom = transcript.scroll_y >= transcript.max_scroll_y - 5
+                        transcript: Optional[VerticalScroll] = None
+                        was_near_bottom = False
+                        try:
+                            transcript = self.app.query_one("#transcript", VerticalScroll)
+                            was_near_bottom = transcript.scroll_y >= transcript.max_scroll_y - 5
+                        except Exception:
+                            transcript = None
                         await self._md_stream.write(chunk)
-                        if was_near_bottom:
+                        if transcript is not None and was_near_bottom:
                             transcript.scroll_end(animate=False)
 
                 if self._stream_closing:
-                    # Drain any remaining chunks before stopping
-                    if self._pending_md_chunks:
-                        chunk = "".join(self._pending_md_chunks)
-                        self._pending_md_chunks.clear()
-                        if self._md_stream is not None and self.is_mounted:
-                            await self._md_stream.write(chunk)
                     break
 
-                # Wait for more chunks or closing signal
-                await asyncio.sleep(0.01)
+                await wake.wait()
 
             # Stop the stream after all chunks drained
             if self._md_stream is not None and self.is_mounted:
@@ -526,8 +550,10 @@ class AssistantTurnCard(Vertical):
             self._think_collapsible.title = f"Thought ({elapsed:.1f}s)"
             self._think_collapsible.display = self._show_thinking
 
-        # Signal drain loop to finish and stop stream
+        # Signal drain loop to finish and stop stream immediately
         self._stream_closing = True
+        if self._md_wake is not None:
+            self._md_wake.set()
         # If no drain task running, stop directly
         if self._md_stream is not None and (self._drain_task is None or self._drain_task.done()):
             # Schedule stop on event loop
@@ -707,6 +733,11 @@ class ClichatTUI(App[None]):
         self._slash_selected: int = 0
         self._slash_dismissed_text: Optional[str] = None
 
+        # Responsive layout state: None = follow terminal width automatically,
+        # True/False = user forced the sidebar visible/hidden via Ctrl+B//sidebar.
+        self._sidebar_override: Optional[bool] = None
+        self._narrow_layout: Optional[bool] = None
+
     def compose(self) -> ComposeResult:
         yield Static("clichat · offline coding agent", id="header-bar")
         with Horizontal(id="workspace-row"):
@@ -737,7 +768,16 @@ class ClichatTUI(App[None]):
                 yield Static("None yet", id="side-files", classes="side-val")
         yield Footer()
 
-    def _welcome_markup(self) -> str:
+    def _welcome_markup(self, *, compact: bool = False) -> str:
+        if compact:
+            # Narrow terminals: basename only and short tips, so the box
+            # stays a few lines instead of wrapping off-screen.
+            return (
+                f"[bold]clichat[/bold] [dim]offline[/dim] · "
+                f"[green]{escape(self.workspace_root.name)}[/green]\n"
+                f"[cyan]/help[/cyan] commands · [cyan]Ctrl+M[/cyan] models · "
+                f"[cyan]Ctrl+B[/cyan] sidebar"
+            )
         branch = get_git_branch(self.workspace_root)
         branch_txt = f"  ·  branch: [cyan]{escape(branch)}[/cyan]" if branch else ""
         return (
@@ -748,6 +788,7 @@ class ClichatTUI(App[None]):
         )
 
     def on_mount(self) -> None:
+        self._apply_responsive_layout()
         self.query_one("#composer", PromptTextArea).focus()
         self._refresh_sidebar()
         if self.initial_model is not None:
@@ -818,7 +859,63 @@ class ClichatTUI(App[None]):
         transcript.mount(card)
         transcript.scroll_end(animate=False)
 
-    def _refresh_header_and_sidebar(self) -> None:
+    def _apply_responsive_layout(self, size: Any = None) -> None:
+        """Adapt sidebar/padding/welcome to the current terminal size.
+
+        Below ``SIDEBAR_AUTO_HIDE_WIDTH`` the sidebar is auto-hidden (the
+        transcript gets the full width) unless the user explicitly toggled
+        it; at/above that width its width tiers down (see
+        ``_sidebar_width_for_screen_width``) instead of always taking 34
+        cells. Narrow screens also get 1-cell transcript/composer padding
+        and the compact welcome box; short screens cap the permission bar.
+        Safe to call before mount completes (missing widgets are skipped).
+        """
+        # ``size`` is the incoming Resize event's size: during _on_resize
+        # ``self.size`` still reports the old terminal size.
+        width = size.width if size is not None else self.size.width
+        height = size.height if size is not None else self.size.height
+        if width <= 0:
+            return
+        narrow = width < NARROW_LAYOUT_WIDTH
+        try:
+            sb = self.query_one("#sidebar")
+        except Exception:
+            return
+        if self._sidebar_override is None:
+            sb.display = width >= SIDEBAR_AUTO_HIDE_WIDTH
+        sb.styles.width = _sidebar_width_for_screen_width(width)
+        if narrow != self._narrow_layout:
+            self._narrow_layout = narrow
+            padding = (0, 1, 0, 1) if narrow else (0, 2, 0, 2)
+            for selector in ("#transcript", "#composer-wrap"):
+                try:
+                    self.query_one(selector).styles.padding = padding
+                except Exception:
+                    pass
+            try:
+                self.query_one("#welcome-box", Static).update(
+                    self._welcome_markup(compact=narrow)
+                )
+            except Exception:
+                pass
+            try:
+                self._refresh_header_and_sidebar(screen_width=width)
+            except Exception:
+                pass
+        try:
+            self.query_one("#permission-bar").styles.max_height = 8 if 0 < height < 24 else 16
+        except Exception:
+            pass
+
+    async def _on_resize(self, event: events.Resize) -> None:
+        # App._on_resize stops the event and only schedules the actual
+        # resize, so a public on_resize either never runs or sees the old
+        # size. Override the private handler, let App update its size
+        # bookkeeping first, then apply layout from event.size.
+        await super()._on_resize(event)
+        self._apply_responsive_layout(size=event.size)
+
+    def _refresh_header_and_sidebar(self, *, screen_width: Optional[int] = None) -> None:
         branch = get_git_branch(self.workspace_root)
         branch_part = f" ({branch})" if branch else ""
         model_name = self.active_model_path.name if self.active_model_path else "no model"
@@ -826,9 +923,14 @@ class ClichatTUI(App[None]):
         if self.session and self.session.last_stats:
             tps = self.session.last_stats.get("tokens_per_sec", 0.0)
             speed_part = f" · {tps:.1f} tok/s"
-        self.query_one("#header-bar", Static).update(
-            Text(f"clichat · {self.workspace_root.name}{branch_part} · {model_name}{speed_part}")
-        )
+        header_width = screen_width if screen_width is not None else self.size.width
+        if header_width and header_width < NARROW_LAYOUT_WIDTH:
+            header_text = f"clichat · {model_name}"
+        else:
+            header_text = (
+                f"clichat · {self.workspace_root.name}{branch_part} · {model_name}{speed_part}"
+            )
+        self.query_one("#header-bar", Static).update(Text(header_text))
         self._refresh_sidebar()
 
     def _refresh_sidebar(self) -> None:
@@ -969,6 +1071,9 @@ class ClichatTUI(App[None]):
     def action_toggle_sidebar(self) -> None:
         sb = self.query_one("#sidebar")
         sb.display = not sb.display
+        # Remember the explicit choice: responsive auto-hide/show on the
+        # next terminal resize must not override the user.
+        self._sidebar_override = bool(sb.display)
 
     def action_toggle_auto(self) -> None:
         self.auto_approve = not self.auto_approve
@@ -993,6 +1098,10 @@ class ClichatTUI(App[None]):
                     self._pending_approval_event.set()
                 cancelled_active = True
         if cancelled_active:
+            try:
+                self.query_one("#permission-bar").display = False
+            except Exception:
+                pass
             self._post_system_note("Stopping generation...")
             return
         now = time.monotonic()
@@ -1222,6 +1331,10 @@ class ClichatTUI(App[None]):
             except Exception as exc:
                 self._post_system_note(f"Model error: {exc}")
                 return
+            kind = probe_gguf_kind(target).get("model_kind")
+            if kind != "text":
+                self._post_system_note(f"{target.name} is a {kind} model; select a text LLM GGUF.")
+                return
             self._load_model_async(target)
             return
         if cmd == "/auto":
@@ -1261,8 +1374,12 @@ class ClichatTUI(App[None]):
             if self._busy or self._loading_model:
                 self._post_system_note("Wait for current operation to finish.")
                 return
-            with self._state_lock:
-                msg = revert_last_file_change(self.undo_stack)
+            try:
+                with self._state_lock:
+                    msg = revert_last_file_change(self.undo_stack)
+            except Exception as exc:
+                self._post_system_note(f"Undo failed: {exc}")
+                return
             self._post_system_note(msg or "Nothing to undo.")
             self._refresh_sidebar()
             return
@@ -1350,6 +1467,8 @@ class ClichatTUI(App[None]):
             return []
         records: List[Dict[str, Any]] = []
         for f in self.tui_session_dir.glob("*.json"):
+            if f.name.startswith("."):
+                continue
             rec = inspect_session_file(f)
             if rec is not None:
                 records.append(rec)
@@ -1744,7 +1863,11 @@ class ClichatTUI(App[None]):
             self._resolve_permission(False)
 
     def on_key(self, event: events.Key) -> None:
-        if self.query_one("#permission-bar").display:
+        try:
+            perm_visible = bool(self.query_one("#permission-bar").display)
+        except Exception:
+            return
+        if perm_visible:
             if event.key == "y":
                 event.prevent_default()
                 self._resolve_permission(True)
@@ -1764,6 +1887,10 @@ class ClichatTUI(App[None]):
         with self._state_lock:
             self._busy = False
             self._cancel_event = None
+        try:
+            self.query_one("#permission-bar").display = False
+        except Exception:
+            pass
         near_bottom = self._is_transcript_near_bottom()
         stats = self.session.last_stats if self.session else None
         turn_card.finalize(cancelled=cancelled, stats=stats)

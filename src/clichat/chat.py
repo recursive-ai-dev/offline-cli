@@ -206,6 +206,12 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         self.llm = llm
         self._sys_support_cache.clear()
         self._tool_support_cache.clear()
+        if hasattr(self, "_msg_token_cache"):
+            self._msg_token_cache.clear()
+        if hasattr(self, "_jinja_formatter_cache"):
+            self._jinja_formatter_cache.clear()
+        if hasattr(self, "_special_tokens_cache"):
+            self._special_tokens_cache.clear()
         self.ctx_size = (
             actual_ctx
             if _is_strict_int(actual_ctx) and actual_ctx > 0
@@ -258,6 +264,12 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
             self._sys_support_cache.clear()
         if hasattr(self, "_tool_support_cache"):
             self._tool_support_cache.clear()
+        if hasattr(self, "_msg_token_cache"):
+            self._msg_token_cache.clear()
+        if hasattr(self, "_jinja_formatter_cache"):
+            self._jinja_formatter_cache.clear()
+        if hasattr(self, "_special_tokens_cache"):
+            self._special_tokens_cache.clear()
 
     def _reset_native_kv_cache(self) -> None:
         """Reset llama.cpp KV/recurrent memory state when switching branches or clearing."""
@@ -654,6 +666,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         *,
         pop_user_on_empty_error: bool,
         rollback_assistant: Optional[dict] = None,
+        rollback_tail: Optional[List[dict]] = None,
     ) -> Generator[str, None, None]:
         """Stream completion for self.messages with context protection and rollback safety."""
         if self.llm is None:
@@ -687,7 +700,9 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
             self._turn_rag_prompt = None
             self._turn_rag_query = None
             self.messages = saved_messages
-            if rollback_assistant is not None:
+            if rollback_tail:
+                self.messages.extend(copy.deepcopy(rollback_tail))
+            elif rollback_assistant is not None:
                 self.messages.append(rollback_assistant)
             elif (
                 pop_user_on_empty_error
@@ -703,7 +718,9 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
             self._sync_active_branch(touch=True)
 
         def _on_empty() -> None:
-            if rollback_assistant is not None:
+            if rollback_tail:
+                self.messages.extend(copy.deepcopy(rollback_tail))
+            elif rollback_assistant is not None:
                 self.messages.append(rollback_assistant)
             elif (
                 pop_user_on_empty_error
@@ -766,16 +783,12 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
             break
         if prompt_idx is None:
             raise ValueError("No user message to regenerate from")
-        rollback_assistant: Optional[dict] = None
-        if self.messages[-1].get("role") == "assistant" and not self.messages[-1].get(
-            "tool_calls"
-        ):
-            rollback_assistant = dict(self.messages[-1])
+        rollback_tail = copy.deepcopy([dict(m) for m in self.messages[prompt_idx + 1 :]])
         del self.messages[prompt_idx + 1 :]
 
         return self._stream_current_messages(
             pop_user_on_empty_error=False,
-            rollback_assistant=rollback_assistant,
+            rollback_tail=rollback_tail or None,
         )
 
     def undo_turns(self, count: int = 1) -> int:
@@ -908,6 +921,14 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         if self.llm is None:
             return "", ""
 
+        cache = getattr(self, "_special_tokens_cache", None)
+        if cache is None:
+            cache = {}
+            self._special_tokens_cache = cache
+        llm_id = id(self.llm)
+        if llm_id in cache:
+            return cache[llm_id]
+
         def _token_text(method_name: str) -> str:
             method = getattr(self.llm, method_name, None)
             if not callable(method):
@@ -933,7 +954,9 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
                 return raw.decode("utf-8", errors="replace")
             return ""
 
-        return _token_text("token_bos"), _token_text("token_eos")
+        result = (_token_text("token_bos"), _token_text("token_eos"))
+        cache[llm_id] = result
+        return result
 
     def _count_messages_tokens(self, messages: List[dict]) -> dict:
         """Count tokens for a given message list against ctx_size."""

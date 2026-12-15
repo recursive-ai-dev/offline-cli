@@ -41,6 +41,7 @@ def _fake_usb(root: Path) -> tuple[Path, Path]:
 def _run(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", str(SCRIPT), *args],
+        check=False,
         cwd=REPO,
         capture_output=True,
         text=True,
@@ -49,7 +50,12 @@ def _run(*args: str) -> subprocess.CompletedProcess:
 
 
 def test_script_syntax():
-    res = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
+    res = subprocess.run(
+        ["bash", "-n", str(SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
     assert res.returncode == 0, res.stderr
 
 

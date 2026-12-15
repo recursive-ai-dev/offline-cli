@@ -10,7 +10,11 @@ import json
 import re
 from typing import List, Optional
 
-from .parsers import CONTINUE_NUDGE
+from .parsers import (
+    CONTINUE_NUDGE,
+    TOOL_TRANSCRIPT_SCAFFOLD_KEY,
+    _is_transcript_scaffold,
+)
 
 
 class ContextOverflowError(ValueError):
@@ -152,14 +156,14 @@ class ContextWindowMixin:
         if not to_compact:
             return None
 
-        # A kept tail sliced mid-turn must not start with orphan tool
-        # exchanges whose user prompt was compacted away.
+        # A kept tail sliced mid-turn must not start with orphan tool/assistant
+        # messages whose user prompt was compacted away; move them into
+        # to_compact so nothing is silently lost and role alternation stays valid.
         while kept and (
-            kept[0].get("role") == "tool"
-            or (kept[0].get("role") == "assistant" and kept[0].get("tool_calls"))
+            kept[0].get("role") != "user"
             or str(kept[0].get("content") or "").startswith("[Context trimmed:")
         ):
-            kept.pop(0)
+            to_compact.append(kept.pop(0))
 
         if (
             exclude_trailing_user
@@ -343,10 +347,24 @@ class ContextWindowMixin:
         recounts only at the end (and correction passes if estimates undershot).
         The final exact count is stashed on ``self._last_trim_token_count`` for callers.
         """
-        protected_prefix = 1 if (convo and convo[0].get("role") == "system") else 0
-        # Also protect the initial user prompt right after system.
-        if protected_prefix < len(convo) and convo[protected_prefix].get("role") == "user":
-            protected_prefix += 1
+        sys_prefix = 1 if (convo and convo[0].get("role") == "system") else 0
+        # Locate the active turn's user prompt (tagged by tool loops, or the
+        # last non-scaffold user message for direct callers). In multi-turn
+        # chats, earlier turns before active_user_idx are trimmed whole first so
+        # the current turn's user prompt is never dropped before older turns.
+        active_user_idx: Optional[int] = None
+        for idx in range(len(convo) - 1, sys_prefix - 1, -1):
+            if convo[idx].get("_clichat_turn_start"):
+                active_user_idx = idx
+                break
+        if active_user_idx is None:
+            for idx in range(len(convo) - 1, sys_prefix - 1, -1):
+                entry = convo[idx]
+                if entry.get("role") == "user" and not _is_transcript_scaffold(entry):
+                    active_user_idx = idx
+                    break
+
+        protected_prefix = (active_user_idx + 1) if active_user_idx is not None else sys_prefix
         # An existing tombstone from an earlier trim round is protected too.
         tombstone_idx: Optional[int] = None
         if protected_prefix < len(convo):
@@ -363,6 +381,31 @@ class ContextWindowMixin:
                 content = str(entry.get("content", ""))
                 return content.startswith("[Tool result:") or content == CONTINUE_NUDGE
             return False
+
+        def drop_oldest_prior_turn() -> int:
+            """Drop the oldest prior conversation turn before active_user_idx."""
+            nonlocal active_user_idx, tombstone_idx, protected_prefix
+            if active_user_idx is None or active_user_idx <= sys_prefix:
+                return 0
+            freed = self._estimate_message_tokens(convo[sys_prefix])
+            del convo[sys_prefix]
+            removed = 1
+            while sys_prefix < active_user_idx - removed:
+                nxt = convo[sys_prefix]
+                role = nxt.get("role")
+                if role in ("assistant", "tool") or (
+                    role == "user" and _is_transcript_scaffold(nxt)
+                ):
+                    freed += self._estimate_message_tokens(nxt)
+                    del convo[sys_prefix]
+                    removed += 1
+                    continue
+                break
+            active_user_idx -= removed
+            protected_prefix -= removed
+            if tombstone_idx is not None:
+                tombstone_idx -= removed
+            return freed
 
         def drop_oldest_exchange() -> int:
             """Delete the exchange at protected_prefix; return estimated tokens freed (0 if none)."""
@@ -382,9 +425,20 @@ class ContextWindowMixin:
                 f"omitted to fit the context window.]"
             )
             if tombstone_idx is not None:
-                convo[tombstone_idx] = {**convo[tombstone_idx], "content": text}
+                convo[tombstone_idx] = {
+                    **convo[tombstone_idx],
+                    "content": text,
+                    TOOL_TRANSCRIPT_SCAFFOLD_KEY: True,
+                }
             else:
-                convo.insert(protected_prefix, {"role": "user", "content": text})
+                convo.insert(
+                    protected_prefix,
+                    {
+                        "role": "user",
+                        "content": text,
+                        TOOL_TRANSCRIPT_SCAFFOLD_KEY: True,
+                    },
+                )
                 tombstone_idx = protected_prefix
                 protected_prefix += 1
 
@@ -404,10 +458,14 @@ class ContextWindowMixin:
             if m:
                 total_dropped = int(m.group(1))
 
-        # Estimate-guided pass: drop exchanges until the estimate fits
-        # (reserve ~24 tokens for the tombstone note itself).
+        # Estimate-guided pass: drop prior turns first, then intra-turn exchanges
+        # (reserving ~24 tokens for the tombstone note when first created).
         estimated = exact_used
         while estimated > budget:
+            freed_prior = drop_oldest_prior_turn()
+            if freed_prior:
+                estimated -= freed_prior
+                continue
             freed = drop_oldest_exchange()
             if not freed:
                 break
@@ -422,11 +480,23 @@ class ContextWindowMixin:
         # Exact correction passes (estimates ignore template overhead).
         exact_used = self._count_messages_tokens(convo)["used"]
         while exact_used > budget:
+            if drop_oldest_prior_turn():
+                exact_used = self._count_messages_tokens(convo)["used"]
+                continue
             freed = drop_oldest_exchange()
             if not freed:
                 break
             total_dropped += 1
             set_tombstone(total_dropped)
+            exact_used = self._count_messages_tokens(convo)["used"]
+
+        # Last-resort safeguard: if dropping all prior turns and exchanges still
+        # leaves exact_used >= ctx_size solely because of the tombstone note,
+        # remove the tombstone and recount before failing the turn.
+        if exact_used >= self.ctx_size and tombstone_idx is not None:
+            del convo[tombstone_idx]
+            tombstone_idx = None
+            protected_prefix -= 1
             exact_used = self._count_messages_tokens(convo)["used"]
 
         self._last_trim_token_count = exact_used

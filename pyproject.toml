@@ -3,8 +3,22 @@ name = "clichat"
 version = "0.1.0"
 description = "Local LLM chat CLI - runs GGUF models from ~/Downloads purely on CPU"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+keywords = ["llm", "gguf", "llama-cpp", "offline", "cli", "tui", "stable-diffusion", "cpu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "llama-cpp-python>=0.2.70",
     "stable-diffusion-cpp-python>=0.4.0",
@@ -18,11 +32,15 @@ dependencies = [
 image = ["stable-diffusion-cpp-python>=0.4.0"]
 dev = ["pytest>=8.0.0", "ruff>=0.4.0"]
 
+[project.urls]
+Repository = "https://github.com/recursive-ai-dev/offline-cli"
+Issues = "https://github.com/recursive-ai-dev/offline-cli/issues"
+
 [project.scripts]
 clichat = "clichat.main:app"
 
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

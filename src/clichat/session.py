@@ -160,6 +160,8 @@ def _list_saved_session_records() -> List[Dict[str, Any]]:
         return []
     records: List[Dict[str, Any]] = []
     for f in sorted(_cli.SESSION_DIR.glob("*.json")):
+        if f.name.startswith("."):
+            continue
         rec = inspect_session_file(f)
         if rec is not None:
             records.append(rec)

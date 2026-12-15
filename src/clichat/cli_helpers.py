@@ -7,7 +7,10 @@ at *call time* via ``_cli``, never captured at import time.
 """
 
 import json
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -267,7 +270,7 @@ def _resolve_initial_prompts(
         except Exception as e:
             diag.print(f"[red]Failed to load character profile:[/red] {escape(str(e))}")
             raise typer.Exit(1)
-        char_val = card.get("system_prompt") or card.get("content") or card.get("system_prompt")
+        char_val = card.get("char_prompt") or card.get("content") or card.get("system_prompt")
         if card.get("system_prompt") and not _is_cli_explicit(ctx, "system") and not settings.get("system"):
             system_val = card["system_prompt"]
         card_sampling.update(card.get("sampling") or {})
@@ -498,6 +501,112 @@ def _build_image_session_from_settings(
         raise typer.Exit(1)
 
 
+def _dup_fd_console(diag: Console):
+    """Return a Console writing to a dup'ed copy of ``diag``'s real fd.
+
+    stable-diffusion.cpp's ``generate_image`` wraps the native call in
+    ``suppress_stdout_stderr`` (sd ``verbose=False``), which dup2()s
+    /dev/null over fds 1/2 *and* replaces ``sys.stdout``/``sys.stderr``
+    for the whole generation. Rich's ``Console(stderr=True)`` resolves
+    ``sys.stderr`` at write time, so every progress refresh during
+    generation went to /dev/null and the terminal froze on the initial
+    0% frame. A dup'ed fd (e.g. fd 5 -> same tty) is unaffected by the
+    dup2() over fd 2, so the progress bar stays visible. Falls back to
+    ``diag`` itself when it has no real fileno (e.g. StringIO in tests).
+    Returns ``(console, file_to_close_or_None)``.
+    """
+    try:
+        real_fd = diag.file.fileno()
+        if real_fd < 0:
+            return diag, None
+        dup_file = os.fdopen(
+            os.dup(real_fd), "w", encoding=getattr(diag.file, "encoding", None) or "utf-8"
+        )
+    except Exception:
+        return diag, None
+    return (
+        Console(
+            file=dup_file,
+            force_terminal=diag.is_terminal,
+            force_interactive=diag.is_interactive,
+        ),
+        dup_file,
+    )
+
+
+class _StepProgressTracker:
+    """Turn per-step backend callbacks into smooth progress + a decode phase.
+
+    The diffusion backend fires one authoritative callback at each step
+    boundary (step 0 immediately, then 1..N as each sampling step
+    completes) and then does VAE decoding inside the same native call
+    with no further callbacks. Between callbacks a step can take tens
+    of seconds on CPU, so ``snapshot()`` interpolates fractionally
+    within the current step using an EMA of observed step durations
+    (capped below the next integer, snapping to the authoritative
+    count at each callback). Total units = steps + 1, where the extra
+    unit is the post-sampling decode phase, estimated at
+    ``_DECODE_EST_FACTOR`` x a step (measured ~2.2-2.7x).
+    """
+
+    _DECODE_EST_FACTOR = 2.5
+
+    def __init__(self, total_steps: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._step = 0
+        self._total = int(total_steps)
+        self._last_time: Optional[float] = None
+        self._step_est: Optional[float] = None
+
+    @property
+    def total_units(self) -> int:
+        return self._total + 1 if self._total > 0 else 0
+
+    def on_step(self, step: int, total_steps: int, now: Optional[float] = None) -> None:
+        now = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if total_steps > 0:
+                self._total = int(total_steps)
+            if self._last_time is not None and step > self._step:
+                per_step = (now - self._last_time) / max(step - self._step, 1)
+                if per_step > 0:
+                    self._step_est = (
+                        per_step
+                        if self._step_est is None
+                        else 0.5 * self._step_est + 0.5 * per_step
+                    )
+            self._step = int(step)
+            self._last_time = now
+
+    def snapshot(self, now: Optional[float] = None):
+        """Return ``(completed_units, total_units, description)``."""
+        now = time.monotonic() if now is None else float(now)
+        with self._lock:
+            step, total = self._step, self._total
+            last_time, est = self._last_time, self._step_est
+        if total <= 0:
+            return 0.0, 0, ""
+        completed = float(step)
+        if step < total:
+            description = f"Sampling step {step + 1}/{total}"
+            if est and last_time is not None:
+                completed += min(max((now - last_time) / est, 0.0), 0.99)
+        else:
+            description = "Decoding image…"
+            if est and last_time is not None:
+                decode_est = est * self._DECODE_EST_FACTOR
+                completed += min(max((now - last_time) / decode_est, 0.0), 0.99)
+        return completed, total + 1, description
+
+    def finish(self):
+        """All work (sampling + decode) is done: snap to 100%."""
+        with self._lock:
+            total = self._total
+        if total <= 0:
+            return 0.0, 0, "Done"
+        return float(total + 1), total + 1, "Done"
+
+
 def _generate_image_with_feedback(
     image_session: ImageSession,
     prompt: str,
@@ -510,52 +619,115 @@ def _generate_image_with_feedback(
     control_strength: float = 0.9,
 ) -> Dict[str, Any]:
     """Run local CPU image generation with terminal progress feedback."""
-    if diag.is_terminal:
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[cyan]{task.description}[/cyan]"),
-            BarColumn(),
-            TaskProgressColumn(),
-            TimeElapsedColumn(),
-            console=diag,
-            transient=True,
-        ) as progress:
-            task_id = progress.add_task(
-                f"Generating {image_session.width}x{image_session.height}",
-                total=image_session.steps,
-            )
+    if diag.is_terminal and diag.is_interactive and not diag.is_dumb_terminal:
+        # Use a dup'ed-fd console: the native generate call redirects
+        # sys.stderr/fd 2 to /dev/null (see _dup_fd_console), which would
+        # otherwise swallow every progress refresh and freeze the bar at 0%.
+        progress_console, dup_file = _dup_fd_console(diag)
+        tracker = _StepProgressTracker(total_steps=image_session.steps)
+        stop_ticker = threading.Event()
+        ticker: Optional[threading.Thread] = None
+        try:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[cyan]{task.description}[/cyan]"),
+                BarColumn(),
+                TaskProgressColumn(),
+                TimeElapsedColumn(),
+                console=progress_console,
+                transient=True,
+            ) as progress:
+                task_id = progress.add_task(
+                    f"Generating {image_session.width}x{image_session.height}",
+                    total=tracker.total_units or image_session.steps,
+                )
 
-            def _on_step(step: int, total_steps: int, _elapsed: float) -> None:
-                if total_steps > 0:
-                    progress.update(
-                        task_id,
-                        total=total_steps,
-                        completed=min(step, total_steps),
-                        description=f"Sampling step {step}/{total_steps}",
+                def _apply_snapshot() -> None:
+                    completed, units, description = tracker.snapshot()
+                    if units > 0:
+                        progress.update(
+                            task_id,
+                            total=units,
+                            completed=completed,
+                            description=description,
+                            refresh=True,
+                        )
+
+                def _tick() -> None:
+                    # Interpolate within the current (tens-of-seconds) step
+                    # and through the callback-free decode phase, between
+                    # the backend's authoritative per-step callbacks.
+                    while not stop_ticker.wait(0.25):
+                        try:
+                            _apply_snapshot()
+                        except Exception:
+                            pass
+
+                def _on_step(step: int, total_steps: int, _elapsed: float) -> None:
+                    if total_steps > 0:
+                        tracker.on_step(step, total_steps)
+                        _apply_snapshot()
+
+                ticker = threading.Thread(
+                    target=_tick, name="clichat-image-progress", daemon=True
+                )
+                ticker.start()
+                try:
+                    result = image_session.generate(
+                        prompt,
+                        init_image=init_image,
+                        mask_image=mask_image,
+                        control_image=control_image,
+                        control_strength=control_strength,
+                        output_path=output_path,
+                        progress_callback=_on_step,
                     )
-
-            return image_session.generate(
-                prompt,
-                init_image=init_image,
-                mask_image=mask_image,
-                control_image=control_image,
-                control_strength=control_strength,
-                output_path=output_path,
-                progress_callback=_on_step,
-            )
+                finally:
+                    stop_ticker.set()
+                    ticker.join(timeout=2)
+                completed, units, description = tracker.finish()
+                if units > 0:
+                    progress.update(
+                        task_id, total=units, completed=completed, description=description
+                    )
+                return result
+        finally:
+            stop_ticker.set()
+            if ticker is not None:
+                ticker.join(timeout=2)
+            if dup_file is not None:
+                dup_file.close()
 
     diag.print(
         f"[dim]Generating {image_session.width}x{image_session.height} "
         f"({image_session.steps} steps)...[/dim]"
     )
-    return image_session.generate(
-        prompt,
-        init_image=init_image,
-        mask_image=mask_image,
-        control_image=control_image,
-        control_strength=control_strength,
-        output_path=output_path,
-    )
+    # Non-terminal: still report every step. Use a dup'ed-fd console for
+    # the same reason as above -- diag would resolve to /dev/null during
+    # the native call and swallow the per-step lines.
+    plain_console, plain_dup_file = _dup_fd_console(diag)
+    plain_tracker = _StepProgressTracker(total_steps=image_session.steps)
+
+    def _on_step_plain(step: int, total_steps: int, _elapsed: float) -> None:
+        plain_tracker.on_step(step, total_steps)
+        if step < total_steps:
+            plain_console.print(f"Sampling step {step + 1}/{total_steps}")
+        else:
+            plain_console.print("Decoding image…")
+
+    try:
+        return image_session.generate(
+            prompt,
+            init_image=init_image,
+            mask_image=mask_image,
+            control_image=control_image,
+            control_strength=control_strength,
+            output_path=output_path,
+            progress_callback=_on_step_plain,
+        )
+    finally:
+        if plain_dup_file is not None:
+            plain_dup_file.close()
 
 
 def _resolve_cli_settings(

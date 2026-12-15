@@ -10,10 +10,17 @@
 #      A failed native build falls back to wheels with a warning.
 #   4. pip install -e . (+ .[dev] unless --no-dev)
 #   5. regenerates shell completions (bash/zsh/fish)
-#   6. prints a version/health report
+#   6. symlinks .venv/bin/clichat into ~/.local/bin/clichat, so bare
+#      `clichat` works in a fresh shell without activating the venv
+#   7. prints a version/health report
 #
 # Everything is idempotent: re-running only downloads/builds what's outdated.
 # Needs network access for pip/git (clichat itself runs fully offline).
+# Re-running on an already-installed airgapped machine also works offline
+# (e.g. booted from the USB stick): use --no-pull --skip-native; the pip
+# upgrade is then non-fatal and the editable reinstall falls back to the
+# venv's local setuptools build deps (--no-build-isolation), keeping the
+# existing install if even that is unavailable.
 #
 # Options:
 #   --check          health/version report only; change nothing
@@ -131,7 +138,8 @@ EOF
 ensure_venv() {
   if [ -x "$VPY" ] && "$VPY" -c 'import sys' >/dev/null 2>&1; then
     log "Using existing venv: $REPO_ROOT/.venv"
-    "$VPIP" install --upgrade pip
+    "$VPIP" install --upgrade pip \
+      || warn "pip upgrade failed (offline?); continuing with existing pip"
     return 0
   fi
   if [ -e "$REPO_ROOT/.venv" ]; then
@@ -143,7 +151,39 @@ ensure_venv() {
   python3 -m venv "$REPO_ROOT/.venv" \
     || die "venv creation failed (Debian/Ubuntu: sudo apt-get install -y python3-venv)"
   log "Upgrading pip"
-  "$VPIP" install --upgrade pip
+  "$VPIP" install --upgrade pip \
+    || warn "pip upgrade failed (offline?); continuing with bundled pip"
+}
+
+# ------------------------------------------------------- clichat (editable) -
+install_clichat() {
+  local spec="."
+  [ "$DO_DEV" -eq 1 ] && spec=".[dev]"
+  log "Installing clichat (editable)$( [ "$DO_DEV" -eq 1 ] && echo ' + dev extras')"
+  # Fast path that also works fully offline: build with the venv's own
+  # setuptools/wheel instead of downloading build deps into an isolated env.
+  if "$VPY" -c 'import setuptools, wheel, sys; sys.exit(0 if int(setuptools.__version__.split(".")[0]) >= 77 else 1)' >/dev/null 2>&1; then
+    log "Using local build deps (--no-build-isolation)"
+    if "$VPIP" install -e "$spec" --no-build-isolation; then
+      return 0
+    fi
+    warn "Local-build install failed; trying standard install..."
+  fi
+  if "$VPIP" install -e "$spec"; then
+    return 0
+  fi
+  warn "Standard install failed (offline?); trying --no-build-isolation --no-deps..."
+  if "$VPIP" install -e "$spec" --no-build-isolation --no-deps; then
+    return 0
+  fi
+  # Airgapped re-run on an already-installed venv: the previous editable
+  # install (entry point + .pth into src/) is still valid -- synced code in
+  # src/ takes effect through it without any reinstall.
+  if [ -x "$REPO_ROOT/.venv/bin/clichat" ]; then
+    warn "Editable reinstall failed (offline?); keeping existing install: $REPO_ROOT/.venv/bin/clichat"
+    return 0
+  fi
+  die "clichat install failed and no existing .venv/bin/clichat to fall back on (network is needed at least once to fetch build deps/dependencies, or seed setuptools+wheel into the venv)"
 }
 
 # ------------------------------------------------------------- native libs -
@@ -210,6 +250,49 @@ for shell, path in targets.items():
 PY
 }
 
+# -------------------------------------------------------------- PATH link --
+# A venv-local `pip install -e .` puts the entry point in ./.venv/bin, which
+# is NOT on $PATH in a fresh shell. Without a link, bare `clichat` dies with
+# "command not found" as soon as the venv is deactivated / a new terminal is
+# opened (previously ~/.local/bin/clichat came from a one-off
+# `pip install --user` whose script used a Python under /mnt/a that is not
+# always mounted, and whose package copy then went stale). Symlink the venv
+# entry point into ~/.local/bin instead, so the editable .venv install stays
+# the single source of truth.
+install_path_link() {
+  local target="$REPO_ROOT/.venv/bin/clichat"
+  [ -n "${HOME:-}" ] || { warn "PATH link skipped: \$HOME is unset"; return 0; }
+  local link_dir="$HOME/.local/bin"
+  local link="$link_dir/clichat"
+  [ -x "$target" ] || { warn "PATH link skipped: $target not executable (install failed?)"; return 0; }
+  mkdir -p "$link_dir"
+  if [ -L "$link" ]; then
+    if [ "$(readlink "$link")" = "$target" ]; then
+      log "PATH link already correct: $link -> $target"
+    else
+      log "Updating PATH link: $link -> $target (was: $(readlink "$link"))"
+      ln -sfn "$target" "$link"
+    fi
+  elif [ -e "$link" ]; then
+    if [ -d "$link" ]; then
+      warn "PATH link skipped: $link is a directory; move it aside and re-run"
+      return 0
+    fi
+    local bak="$link.bak.$(date +%Y%m%d%H%M%S)"
+    warn "Moving existing $link aside to $bak (stale pip --user script?)"
+    mv "$link" "$bak"
+    ln -s "$target" "$link"
+  else
+    ln -s "$target" "$link"
+    log "PATH link created: $link -> $target"
+  fi
+  case ":$PATH:" in
+    *":$link_dir:"*) ;;
+    *) warn "$link_dir is not on your PATH; add e.g. to ~/.bashrc / ~/.profile:"
+       warn '  export PATH="$HOME/.local/bin:$PATH"' ;;
+  esac
+}
+
 # ---------------------------------------------------------------- report ---
 report() {
   echo
@@ -223,6 +306,19 @@ report() {
   printf '  python:      %s\n' "$("$VPY" --version 2>&1)"
   printf '  pip:         %s\n' "$("$VPIP" --version 2>/dev/null | cut -d' ' -f1-2)"
   printf '  clichat:     %s\n' "$("$REPO_ROOT/.venv/bin/clichat" --version 2>/dev/null || echo 'not installed')"
+  local _link="${HOME:-}/.local/bin/clichat" _target="$REPO_ROOT/.venv/bin/clichat"
+  if [ -L "$_link" ] && [ "$(readlink "$_link")" = "$_target" ]; then
+    printf '  PATH link:   %s -> %s\n' "$_link" "$_target"
+  elif [ -e "$_link" ] || [ -L "$_link" ]; then
+    warn "  PATH link:   $_link exists but does not point at $_target (run ./install.sh)"
+  else
+    warn "  PATH link:   missing ($_link); bare 'clichat' will fail in a fresh shell (run ./install.sh)"
+  fi
+  if command -v clichat >/dev/null 2>&1; then
+    printf '  on PATH:     %s\n' "$(command -v clichat)"
+  else
+    warn "  on PATH:     clichat not found (venv not activated and no working PATH link?)"
+  fi
   "$VPIP" show clichat 2>/dev/null | grep -E '^Location:|^Editable' | sed 's/^/  /' || true
   "$VPY" - <<'PY'
 import importlib.metadata as md
@@ -292,14 +388,10 @@ fi
 ensure_venv
 install_native
 
-log "Installing clichat (editable)$( [ "$DO_DEV" -eq 1 ] && echo ' + dev extras')"
-if [ "$DO_DEV" -eq 1 ]; then
-  "$VPIP" install -e ".[dev]"
-else
-  "$VPIP" install -e .
-fi
+install_clichat
 
 install_completions
+install_path_link
 
 if [ "$DO_TEST" -eq 1 ]; then
   log "Running test suite"
@@ -309,6 +401,6 @@ fi
 report
 
 echo
-log "Done. Run clichat via:  $REPO_ROOT/.venv/bin/clichat   (or activate .venv)"
+log "Done. Run clichat via:  clichat   (or: $REPO_ROOT/.venv/bin/clichat)"
 echo "  Completions: bash needs bash-completion installed; zsh needs ~/.zsh/completions in fpath."
 echo "  Re-run anytime to update. Options: --help"

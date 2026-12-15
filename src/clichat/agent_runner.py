@@ -128,8 +128,10 @@ def _final_summary(
                 msg = choices[0].get("message") or {}
                 raw = str(msg.get("content") or choices[0].get("text") or "")
                 from .parsers import split_reasoning_and_content
-                _, visible = split_reasoning_and_content(raw, initial_in_thinking=opens_thinking)
-                return (visible or raw).strip()
+                thinking, visible = split_reasoning_and_content(
+                    raw, initial_in_thinking=opens_thinking
+                )
+                return (visible if (visible or thinking) else raw).strip()
     except Exception:
         pass
     return ""
@@ -201,13 +203,14 @@ def run_agent_turn(
     else:
         convo.insert(0, {"role": "system", "content": autopilot_note})
 
-    # Persisted-transcript slice starts right after the current user prompt;
-    # intra-turn trimming may insert a tombstone there, which the extractor
-    # drops, so the index stays valid for the life of the turn.
-    transcript_start = next(
-        (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
-        len(convo),
+    # Mark the current turn's user prompt so transcript_start stays exact
+    # even if _trim_tool_loop_context drops earlier turns from convo.
+    turn_user_idx = next(
+        (i for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
+        None,
     )
+    if turn_user_idx is not None:
+        convo[turn_user_idx] = {**convo[turn_user_idx], "_clichat_turn_start": True}
 
     budget = session._prompt_budget(session.max_tokens)
     t_first: Optional[float] = None
@@ -337,8 +340,12 @@ def run_agent_turn(
 
                 if halt_reason is not None:
                     # Keep the conversation well-formed for the summary pass.
-                    _append_tool_result(convo, native_tools, tc,
-                                        "[Tool skipped: time budget exhausted.]")
+                    _append_tool_result(
+                        convo,
+                        native_tools,
+                        tc,
+                        f"[Tool skipped: {halt_reason} stopped tool execution.]",
+                    )
                     continue
 
                 if on_tool_start is not None:
@@ -394,7 +401,9 @@ def run_agent_turn(
                     on_tool_end(name, approved, output)
 
                 call_sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
-                outcome_hash = hashlib.md5(output.encode()).hexdigest()[:16]
+                outcome_hash = hashlib.md5(
+                    output.encode("utf-8", errors="replace")
+                ).hexdigest()[:16]
                 round_call_sigs.append(call_sig)
                 loop_detector.record_call(call_sig, outcome_hash)
 
@@ -411,6 +420,26 @@ def run_agent_turn(
             last_round_denied = bool(calls) and round_denied == len(calls)
             if round_call_sigs:
                 loop_detector.record_round(tuple(round_call_sigs))
+                if halt_reason is None:
+                    if loop_detector.check_circuit_breaker():
+                        if convo and convo[-1].get("role") == "tool":
+                            convo[-1]["content"] = (
+                                f"{convo[-1]['content']}\n\n"
+                                "[Loop detected: circuit breaker triggered. "
+                                "Stopping tool execution and summarizing progress.]"
+                            )
+                        halt_reason = "loop_detected"
+                    else:
+                        round_warning = loop_detector.check_warning()
+                        if (
+                            round_warning
+                            and convo
+                            and convo[-1].get("role") == "tool"
+                            and "[Loop warning:" not in str(convo[-1].get("content", ""))
+                        ):
+                            convo[-1]["content"] = (
+                                f"{convo[-1]['content']}\n\n{round_warning}"
+                            )
             if halt_reason is not None:
                 stop_reason = halt_reason
                 break
@@ -466,6 +495,13 @@ def run_agent_turn(
     cancelled = stop_reason == "cancelled"
     if final_content:
         if tools_executed or activity:
+            transcript_start = next(
+                (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("_clichat_turn_start")),
+                next(
+                    (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("role") == "user"),
+                    len(convo),
+                ),
+            )
             retained_transcript = extract_retained_tool_transcript(
                 convo,
                 start_index=transcript_start,

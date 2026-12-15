@@ -43,6 +43,7 @@ from .cli_helpers import (
     _stdin_has_real_fd,
     _validate_tools_root,
 )
+from .doctor import verify_offline
 from .cli_slash_chat import _dispatch_user_input as _dispatch_user_input
 from .cli_slash_chat import _handle_attach as _handle_attach
 from .cli_slash_chat import _handle_command as _handle_command
@@ -252,6 +253,22 @@ def show_config(
         title="clichat Configuration",
         border_style="blue",
     ))
+
+
+@app.command("doctor")
+def doctor_command(
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Show details for passing checks"),
+    run_verification: bool = typer.Option(True, "--verify-offline/--no-verify-offline", help="Run offline guarantee verification"),
+) -> None:
+    """Self-audit the running environment for the offline guarantee (air-gapped smoke test).
+    
+    Exits 0 on PASS, non-zero on FAIL. Use --no-verify-offline to skip the check.
+    """
+    if run_verification:
+        exit_code = verify_offline(verbose=verbose)
+        raise typer.Exit(exit_code)
+    else:
+        console.print("[yellow]Offline verification skipped (--no-verify-offline)[/yellow]")
 
 
 @app.command("info")

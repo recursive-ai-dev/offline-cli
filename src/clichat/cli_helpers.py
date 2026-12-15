@@ -34,6 +34,7 @@ from rich.progress import (
 )
 
 from ._llama_compat import grammar_from_json_schema, grammar_from_string
+from .agent_tools import set_run_command_allowlist
 from .config import load_config, resolve_runtime_settings
 from .info import format_bytes, format_params, probe_gguf_kind
 
@@ -74,6 +75,10 @@ def _load_user_config_or_exit(diag: Console) -> Dict[str, Any]:
             f"[yellow]Config warning:[/yellow] unknown key "
             f"'{escape(str(warning))}' in {escape(str(config.get('path')))}"
         )
+    # Apply run_command allowlist from config (if set)
+    allowlist = config.get("defaults", {}).get("run_command_allowlist")
+    if allowlist:
+        set_run_command_allowlist(allowlist)
     return config
 
 

@@ -133,6 +133,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "rag_embed_model": None,
     "tools": False,
     "tools_root": None,
+    "run_command_allowlist": None,
 }
 
 _CONFIG_SECTION_KEYS: Dict[str, Dict[str, str]] = {
@@ -144,6 +145,9 @@ _CONFIG_SECTION_KEYS: Dict[str, Dict[str, str]] = {
     "tools": {
         "enabled": "tools",
         "root": "tools_root",
+    },
+    "run_command": {
+        "allowlist": "run_command_allowlist",
     },
 }
 
@@ -271,6 +275,25 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
                 defaults[key] = val.strip() or None
             else:
                 raise ValueError(f"Config '{key}' must be a string")
+        elif key == "run_command_allowlist":
+            if val is None:
+                defaults[key] = None
+            elif isinstance(val, str):
+                # Comma-separated string
+                defaults[key] = [item.strip() for item in val.split(",") if item.strip()]
+            elif isinstance(val, list):
+                # List of strings
+                cleaned = []
+                for item in val:
+                    if isinstance(item, str):
+                        s = item.strip()
+                        if s:
+                            cleaned.append(s)
+                    else:
+                        raise ValueError("Config 'run_command_allowlist' must contain strings")
+                defaults[key] = cleaned
+            else:
+                raise ValueError("Config 'run_command_allowlist' must be a comma-separated string or a list of strings")
         elif key == "image_negative_prompt":
             if val is None:
                 defaults[key] = ""
@@ -560,6 +583,9 @@ def render_default_config_toml() -> str:
         "# [tools]\n"
         "# enabled = false\n"
         "# root = \"~/projects/my-app\"\n\n"
+        "# Optional run_command allowlist (defence-in-depth):\n"
+        "# [run_command]\n"
+        "# allowlist = [\"git\", \"python3\", \"pytest\", \"make\"]  # only these binaries may run\n\n"
         "# Optional image-generation GGUF defaults:\n"
         "# image_output_dir = \"~/Pictures/clichat\"\n"
         "# image_width = 512\n"

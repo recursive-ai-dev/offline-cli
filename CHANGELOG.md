@@ -60,3 +60,14 @@
 
 ## image_gen.py sweep
 - Deduplicated the auto-named output path logic in `_resolve_output_targets` (identical behaviour). Reviewed progress-callback locking, atomic saves, model reload rollback: no defects found.
+
+## TUI reliability & polish pass
+- **Composer text preserved on rejected submits** (`tui.py`): pressing Enter while the model is loading, the agent is busy, or no model is loaded no longer discards the typed message — the composer is cleared only once the turn is accepted.
+- **Markdown stream cleanup** (`AssistantTurnCard`): the drain loop now stops/clears the `MarkdownStream` even when the turn card was unmounted mid-stream (previously leaked), and drain/stop errors are logged instead of silently swallowed.
+- **Off-UI-thread model scanning**: startup text-model detection and the model-picker rows (per-file stat + GGUF header probe) run in a worker; `ModelSelectModal` receives prebuilt `(path, label)` entries instead of doing disk I/O in `compose()`.
+- **Git-branch refresh caching**: `get_git_branch` (already pure-Python after the final polish pass) is now cached with a 5 s TTL so terminal resizes stop re-reading `.git/HEAD` on every event; token-count sidebar refresh re-tokenizes only when the message count changes (explicitly invalidated on model swap, resume, and compaction).
+- **Prompt history**: in-progress drafts are preserved while browsing history and restored on wrap-around; Down now works on multi-line entries (cursor position no longer swallows the keypress); history is capped at 100 entries; loading an entry parks the cursor at the end.
+- **Approval wait simplified**: the tool-approval worker blocks on the approval event directly (every cancel path already sets it with a `False` result) instead of polling at 10 Hz.
+- **Transcript**: mounted cards are pruned past a 400-child cap (only while the user is scrolled to the bottom), and resume re-rendering awaits transcript removals before mounting the restored history.
+- **Misc**: dead branch removed in `_resolve_resume_path`; repeated busy-guards collapsed into `_gate_busy()`; `/diff` notes when it shows only the last 5 files; model/resume modals share a `SessionPickerModal` base (identical chrome, ids preserved).
+- Verified: 321 tests pass (5 new regression tests in `tests/test_agent_tui.py`), 5 skipped (pre-existing).

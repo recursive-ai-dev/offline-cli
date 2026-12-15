@@ -228,6 +228,45 @@ _GIT_DISABLE_HOOKS = True   # workspace hooks are model-writable => shell escape
 _NETWORK_ISOLATION_MODE = "auto"   # "off" | "auto" | "required"
 
 
+# Run command allowlist (empty = disabled; set via CLICHAT_RUN_COMMAND_ALLOWLIST
+# or config run_command.allowlist). Contains normalized basenames (e.g. "python3", "git").
+_RUN_COMMAND_ALLOWLIST: frozenset[str] = frozenset()
+
+# Minimal PATH mode (CLICHAT_RUN_COMMAND_MINIMAL_PATH=1). When enabled, replace
+# inherited PATH with a safe minimal set (venv bin + /usr/bin + /bin).
+_RUN_COMMAND_MINIMAL_PATH = False
+
+
+def _load_run_command_allowlist() -> frozenset[str]:
+    """Load allowlist from env var or config. Comma-separated, case-insensitive."""
+    import os
+    global _RUN_COMMAND_ALLOWLIST, _RUN_COMMAND_MINIMAL_PATH
+
+    # Env var: CLICHAT_RUN_COMMAND_ALLOWLIST
+    env_list = os.environ.get("CLICHAT_RUN_COMMAND_ALLOWLIST", "").strip()
+    if env_list:
+        items = [item.strip().lower() for item in env_list.split(",") if item.strip()]
+        _RUN_COMMAND_ALLOWLIST = frozenset(items)
+    else:
+        _RUN_COMMAND_ALLOWLIST = frozenset()
+
+    # Env var: CLICHAT_RUN_COMMAND_MINIMAL_PATH
+    _RUN_COMMAND_MINIMAL_PATH = os.environ.get("CLICHAT_RUN_COMMAND_MINIMAL_PATH", "").strip() in ("1", "true", "yes", "on")
+
+
+# Load on import
+_load_run_command_allowlist()
+
+
+def set_run_command_allowlist(allowlist: list[str] | frozenset[str]) -> None:
+    """Update the run_command allowlist from config (called after config load)."""
+    global _RUN_COMMAND_ALLOWLIST
+    if allowlist:
+        _RUN_COMMAND_ALLOWLIST = frozenset(item.strip().lower() for item in allowlist if item.strip())
+    else:
+        _RUN_COMMAND_ALLOWLIST = frozenset()
+
+
 def set_network_isolation(mode: str) -> None:
     """Configure kernel-enforced offline mode for run_command.
 
@@ -700,6 +739,14 @@ def _validate_command_stage(argv: List[str], *, resolved_root: Path) -> Tuple[Li
     if exe_base in _BLOCKED_EXECUTABLES or effective_base in _BLOCKED_EXECUTABLES:
         raise PermissionError(f"Executable '{Path(exe).name}' is blocked in sandboxed run_command")
 
+    # Allowlist check (if configured): only listed binaries may run.
+    # Blocklist still applies on top of allowlist.
+    if _RUN_COMMAND_ALLOWLIST and effective_base not in _RUN_COMMAND_ALLOWLIST:
+        raise PermissionError(
+            f"Executable '{effective_base}' is not in the allowlist "
+            f"(CLICHAT_RUN_COMMAND_ALLOWLIST or config run_command.allowlist)"
+        )
+
     rest = argv[1:]
     short_eval = _SHORT_EVAL_LETTERS.get(effective_base, "")
     long_eval = _LONG_EVAL_FLAGS.get(effective_base, frozenset())
@@ -872,6 +919,20 @@ def _tool_run_command(
         drop_names={*(_BLOCKED_ENV_NAMES - {"PATH"}), "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY"},
         drop_prefixes=_BLOCKED_ENV_PREFIXES,
     )
+
+    # Minimal PATH mode: replace inherited PATH with a safe, controlled set.
+    # This prevents a model from tricking a child into picking up a rogue
+    # python/git earlier in PATH. Opt-in via CLICHAT_RUN_COMMAND_MINIMAL_PATH=1.
+    if _RUN_COMMAND_MINIMAL_PATH:
+        minimal_path_parts: list[str] = []
+        # 1. Venv bin (if running in a venv)
+        venv_bin = os.environ.get("VIRTUAL_ENV")
+        if venv_bin:
+            minimal_path_parts.append(os.path.join(venv_bin, "bin"))
+        # 2. System standard paths
+        minimal_path_parts.extend(["/usr/bin", "/bin"])
+        base_env["PATH"] = os.pathsep.join(minimal_path_parts)
+
     base_env.update({
         "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
         "PAGER": "cat", "GIT_PAGER": "cat",

@@ -53,6 +53,11 @@ from .session_store import inspect_session_file
 # Max streaming repaint rate for assistant turn cards (~30 Hz).
 _TURN_FLUSH_INTERVAL_S = 1.0 / 30.0
 
+# Transcript child cap. Long sessions otherwise accumulate an unbounded
+# number of mounted cards; the oldest are pruned (when the user is scrolled
+# to the bottom, so reading history is never disturbed mid-scroll).
+_TRANSCRIPT_MAX_CHILDREN = 400
+
 SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/help", "Show commands and keyboard shortcuts"),
     ("/model", "Switch GGUF model (or /model <name|num>)"),
@@ -144,15 +149,31 @@ class PromptSubmitRequested(Message):
 class PromptTextArea(TextArea):
     """Multi-line input box where Enter submits and Ctrl+J / Shift+Enter inserts a newline."""
 
+    _HISTORY_LIMIT = 100
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.prompt_history: List[str] = []
         self.prompt_history_idx: int = -1
+        # Draft typed while browsing history, restored on wrap-around.
+        self._history_draft: Optional[str] = None
+
+    def _end_location(self) -> Tuple[int, int]:
+        lines = self.text.splitlines()
+        if not lines:
+            return (0, 0)
+        return (len(lines) - 1, len(lines[-1]))
 
     async def _on_key(self, event: events.Key) -> None:
         # Slash-command suggestions (when visible) get first refusal of
         # Tab/Enter/Up/Down/Escape; everything else falls through to the
         # history / submit handling below.
+        #
+        # NOTE: the private ``_on_key`` hook is deliberate. TextArea handles
+        # printable keys inside its own ``_on_key``; overriding the public
+        # ``on_key`` instead would run *after* TextArea's handling (or require
+        # re-implementing it), so this subclass chains onto the same private
+        # hook the base class uses.
         try:
             app: Any = self.app
         except Exception:
@@ -174,46 +195,56 @@ class PromptTextArea(TextArea):
             if text:
                 if not self.prompt_history or self.prompt_history[-1] != text:
                     self.prompt_history.append(text)
+                    if len(self.prompt_history) > self._HISTORY_LIMIT:
+                        del self.prompt_history[: -self._HISTORY_LIMIT]
                 self.prompt_history_idx = -1
+                self._history_draft = None
                 self.post_message(PromptSubmitRequested(self.text))
             return
         if event.key == "up" and self.cursor_location[0] == 0 and self.prompt_history:
             event.prevent_default()
             event.stop()
             if self.prompt_history_idx == -1:
+                # Entering history browse: remember the in-progress draft.
+                self._history_draft = self.text
                 self.prompt_history_idx = len(self.prompt_history) - 1
             elif self.prompt_history_idx > 0:
                 self.prompt_history_idx -= 1
             self.load_text(self.prompt_history[self.prompt_history_idx])
+            self.move_cursor(self._end_location())
             return
         if event.key == "down" and self.prompt_history_idx != -1:
-            line_count = len(self.text.splitlines()) or 1
-            if self.cursor_location[0] >= line_count - 1:
-                event.prevent_default()
-                event.stop()
-                if self.prompt_history_idx < len(self.prompt_history) - 1:
-                    self.prompt_history_idx += 1
-                    self.load_text(self.prompt_history[self.prompt_history_idx])
-                else:
-                    self.prompt_history_idx = -1
-                    self.load_text("")
-                return
+            # While browsing history, Down always walks back toward the
+            # present (load_text parks the cursor on row 0, so a
+            # cursor-position check would swallow multi-line entries).
+            event.prevent_default()
+            event.stop()
+            if self.prompt_history_idx < len(self.prompt_history) - 1:
+                self.prompt_history_idx += 1
+                self.load_text(self.prompt_history[self.prompt_history_idx])
+                self.move_cursor(self._end_location())
+            else:
+                self.prompt_history_idx = -1
+                self.load_text(self._history_draft or "")
+                self._history_draft = None
+                self.move_cursor(self._end_location())
+            return
         await super()._on_key(event)
 
 
-class ModelSelectModal(ModalScreen[Optional[Path]]):
-    """Modal picker for selecting a local GGUF model."""
+class SessionPickerModal(ModalScreen[Optional[Path]]):
+    """Shared chrome for the model/resume list-picker modals.
 
-    BINDINGS: ClassVar[List[Binding]] = [
-        Binding("escape", "cancel", "Cancel"),
-    ]
+    Styling uses class selectors so subclasses keep their element ids
+    (handlers and tests query e.g. ``#resume-modal-list``).
+    """
 
     DEFAULT_CSS = """
-    ModelSelectModal {
+    SessionPickerModal {
         align: center middle;
         background: rgba(10, 12, 16, 0.78);
     }
-    #model-modal-box {
+    SessionPickerModal .picker-box {
         width: 78%;
         max-width: 96;
         height: auto;
@@ -222,103 +253,63 @@ class ModelSelectModal(ModalScreen[Optional[Path]]):
         border: round #3b82f6;
         padding: 1 2;
     }
-    #model-modal-title {
+    SessionPickerModal .picker-title {
         text-style: bold;
         color: #e6edf3;
         margin-bottom: 1;
     }
-    #model-modal-list {
+    SessionPickerModal .picker-list {
         height: auto;
         max-height: 20;
         background: #0d1117;
         border: solid #30363d;
         margin-bottom: 1;
     }
-    #model-modal-hint {
+    SessionPickerModal .picker-hint {
         color: #8b949e;
     }
     """
 
-    def __init__(
-        self,
-        manager: ModelManager,
-        models: List[Path],
-        active_path: Optional[Path] = None,
-    ) -> None:
-        super().__init__()
-        self.manager = manager
-        self.models = models
-        self.active_path = active_path
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="model-modal-box"):
-            yield Label("Select Local GGUF Model", id="model-modal-title")
-            items: List[ListItem] = []
-            for idx, m in enumerate(self.models, 1):
-                try:
-                    size_gb = m.stat().st_size / (1024**3)
-                except OSError:
-                    size_gb = 0.0
-                kind_info = probe_gguf_kind(m)
-                kind = kind_info.get("model_kind", "text")
-                badge = ""
-                if kind == "image":
-                    badge = f" [image: {kind_info.get('image_arch') or 'sd'}]"
-                elif kind == "audio":
-                    badge = " [audio]"
-                active = " (active)" if self.active_path and m.resolve() == self.active_path.resolve() else ""
-                label = f"{idx}. {self.manager.display_name(m)} ({size_gb:.1f} GB){badge}{active}"
-                items.append(ListItem(Label(Text(label))))
-            yield ListView(*items, id="model-modal-list")
-            yield Label("Enter: load model   Esc: cancel", id="model-modal-hint")
-
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        lv = self.query_one("#model-modal-list", ListView)
-        idx = lv.index
-        if idx is not None and 0 <= idx < len(self.models):
-            self.dismiss(self.models[idx])
+    BINDINGS: ClassVar[List[Binding]] = [
+        Binding("escape", "cancel", "Cancel"),
+    ]
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
-class ResumeSelectModal(ModalScreen[Optional[Path]]):
-    """Modal picker for autosaved TUI sessions (newest first)."""
+class ModelSelectModal(SessionPickerModal):
+    """Modal picker for selecting a local GGUF model.
 
-    BINDINGS: ClassVar[List[Binding]] = [
-        Binding("escape", "cancel", "Cancel"),
-    ]
-
-    DEFAULT_CSS = """
-    ResumeSelectModal {
-        align: center middle;
-        background: rgba(10, 12, 16, 0.78);
-    }
-    #resume-modal-box {
-        width: 78%;
-        max-width: 96;
-        height: auto;
-        max-height: 80%;
-        background: #161b22;
-        border: round #3b82f6;
-        padding: 1 2;
-    }
-    #resume-modal-title {
-        text-style: bold;
-        color: #e6edf3;
-        margin-bottom: 1;
-    }
-    #resume-modal-list {
-        height: auto;
-        max-height: 20;
-        background: #0d1117;
-        border: solid #30363d;
-        margin-bottom: 1;
-    }
-    #resume-modal-hint {
-        color: #8b949e;
-    }
+    ``entries`` are ``(path, display_label)`` rows prebuilt off the UI
+    thread (the size stat and GGUF kind probe are disk I/O).
     """
+
+    def __init__(self, entries: List[Tuple[Path, str]]) -> None:
+        super().__init__()
+        self.entries = entries
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="model-modal-box", classes="picker-box"):
+            yield Label("Select Local GGUF Model", id="model-modal-title", classes="picker-title")
+            items: List[ListItem] = []
+            for idx, (_path, label) in enumerate(self.entries, 1):
+                items.append(ListItem(Label(Text(f"{idx}. {label}"))))
+            yield ListView(*items, id="model-modal-list", classes="picker-list")
+            yield Label("Enter: load model   Esc: cancel", id="model-modal-hint", classes="picker-hint")
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        lv = self.query_one("#model-modal-list", ListView)
+        idx = lv.index
+        if idx is not None and 0 <= idx < len(self.entries):
+            self.dismiss(self.entries[idx][0])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ResumeSelectModal(SessionPickerModal):
+    """Modal picker for autosaved TUI sessions (newest first)."""
 
     def __init__(
         self,
@@ -330,8 +321,8 @@ class ResumeSelectModal(ModalScreen[Optional[Path]]):
         self.current_path = current_path
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="resume-modal-box"):
-            yield Label("Resume Autosaved TUI Session", id="resume-modal-title")
+        with Vertical(id="resume-modal-box", classes="picker-box"):
+            yield Label("Resume Autosaved TUI Session", id="resume-modal-title", classes="picker-title")
             items: List[ListItem] = []
             for rec in self.records:
                 path = rec["path"]
@@ -347,8 +338,8 @@ class ResumeSelectModal(ModalScreen[Optional[Path]]):
                     meta += f" · {ts}"
                 label = f"{rec.get('stem', path.stem)}{active}  ({meta})\n{rec.get('preview') or ''}"
                 items.append(ListItem(Label(Text(label))))
-            yield ListView(*items, id="resume-modal-list")
-            yield Label("Enter: resume session   Esc: cancel", id="resume-modal-hint")
+            yield ListView(*items, id="resume-modal-list", classes="picker-list")
+            yield Label("Enter: resume session   Esc: cancel", id="resume-modal-hint", classes="picker-hint")
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         lv = self.query_one("#resume-modal-list", ListView)
@@ -556,12 +547,17 @@ class AssistantTurnCard(Vertical):
 
                 await wake.wait()
 
-            # Stop the stream after all chunks drained
-            if self._md_stream is not None and self.is_mounted:
-                await self._md_stream.stop()
+            # Stop the stream after all chunks drained. Do this even when the
+            # card was unmounted mid-drain: skipping the stop leaks the open
+            # MarkdownStream and leaves self._md_stream set forever.
+            if self._md_stream is not None:
+                try:
+                    await self._md_stream.stop()
+                except Exception as stop_exc:
+                    self.log(f"error stopping markdown stream: {stop_exc!r}")
                 self._md_stream = None
-        except Exception:
-            # Ensure stream is cleaned up on error
+        except Exception as exc:
+            self.log(f"error draining markdown stream: {exc!r}")
             if self._md_stream is not None:
                 try:
                     await self._md_stream.stop()
@@ -595,7 +591,10 @@ class AssistantTurnCard(Vertical):
     async def _stop_stream_direct(self) -> None:
         """Direct stream stop when no drain loop is running."""
         if self._md_stream is not None:
-            await self._md_stream.stop()
+            try:
+                await self._md_stream.stop()
+            except Exception as stop_exc:
+                self.log(f"error stopping markdown stream: {stop_exc!r}")
             self._md_stream = None
 
 
@@ -742,6 +741,9 @@ class ClichatTUI(App[None]):
         self.session: Optional[ChatSession] = None
         self.active_model_path: Optional[Path] = None
         self.active_model_info: Optional[Dict[str, Any]] = None
+        # Mutated by the turn worker (via run_agent_turn) while a turn runs;
+        # readers (/undo, /diff, _refresh_sidebar) take snapshot copies under
+        # _state_lock and are blocked from mutating while self._busy is set.
         self.undo_stack: List[FileChangeRecord] = []
 
         self._busy = False
@@ -767,6 +769,17 @@ class ClichatTUI(App[None]):
         # True/False = user forced the sidebar visible/hidden via Ctrl+B//sidebar.
         self._sidebar_override: Optional[bool] = None
         self._narrow_layout: Optional[bool] = None
+
+        # UI-thread caches. get_git_branch() and session.count_tokens() do
+        # real work (subprocess / whole-history tokenization) and are hit on
+        # every resize/refresh, so they are cached and invalidated explicitly.
+        self._branch_cache: Tuple[float, Optional[str]] = (0.0, None)
+        # (message count, used tokens, total tokens); None forces a recompute.
+        # None (not a 0-count tuple) so a freshly loaded session with an
+        # empty history still populates the context readout once.
+        self._tok_cache: Optional[Tuple[int, int, int]] = None
+        # Keep a strong reference so the resume re-render task is not GC'd.
+        self._resume_render_task: Optional[asyncio.Task] = None
 
     def compose(self) -> ComposeResult:
         yield Static("clichat · offline coding agent", id="header-bar")
@@ -798,6 +811,19 @@ class ClichatTUI(App[None]):
                 yield Static("None yet", id="side-files", classes="side-val")
         yield Footer()
 
+    def _git_branch_cached(self, *, max_age_s: float = 5.0) -> Optional[str]:
+        """Cached :func:`get_git_branch` for refresh/resize paths.
+
+        The underlying call spawns a ``git`` subprocess; running it on every
+        resize event janks the UI, and the branch rarely changes mid-session.
+        """
+        now = time.monotonic()
+        ts, branch = self._branch_cache
+        if now - ts > max_age_s:
+            branch = get_git_branch(self.workspace_root)
+            self._branch_cache = (now, branch)
+        return branch
+
     def _welcome_markup(self, *, compact: bool = False) -> str:
         if compact:
             # Narrow terminals: basename only and short tips, so the box
@@ -808,7 +834,7 @@ class ClichatTUI(App[None]):
                 f"[cyan]/help[/cyan] commands · [cyan]Ctrl+M[/cyan] models · "
                 f"[cyan]Ctrl+B[/cyan] sidebar"
             )
-        branch = get_git_branch(self.workspace_root)
+        branch = self._git_branch_cached()
         branch_txt = f"  ·  branch: [cyan]{escape(branch)}[/cyan]" if branch else ""
         return (
             f"[bold]clichat[/bold] [dim](100% offline · no network · no loopback)[/dim]\n"
@@ -824,18 +850,29 @@ class ClichatTUI(App[None]):
         if self.initial_model is not None:
             self._load_model_async(self.initial_model)
         else:
-            models = [
-                m for m in self.manager.list_models()
-                if probe_gguf_kind(m).get("model_kind") == "text"
-            ]
-            if not models:
-                self._post_system_note(
-                    f"No text GGUF models found in {self.manager.model_dir}. Press Ctrl+M to inspect."
-                )
-            elif len(models) == 1:
-                self._load_model_async(models[0])
-            else:
-                self.action_choose_model()
+            # GGUF header probing reads disk; scan in a worker so the first
+            # paint is never blocked by a large model directory.
+            self._scan_text_models()
+
+    @work(thread=True)
+    def _scan_text_models(self) -> None:
+        models = [
+            m for m in self.manager.list_models()
+            if probe_gguf_kind(m).get("model_kind") == "text"
+        ]
+        self._safe_call_from_thread(self._on_text_models_scanned, models)
+
+    def _on_text_models_scanned(self, models: List[Path]) -> None:
+        if self._unmounting:
+            return
+        if not models:
+            self._post_system_note(
+                f"No text GGUF models found in {self.manager.model_dir}. Press Ctrl+M to inspect."
+            )
+        elif len(models) == 1:
+            self._load_model_async(models[0])
+        else:
+            self.action_choose_model()
 
     def _safe_call_from_thread(self, fn: Callable[..., None], *args: Any) -> None:
         """Safely call a UI function from a worker thread, checking mount state."""
@@ -883,11 +920,36 @@ class ClichatTUI(App[None]):
             finally:
                 self._session_lock.release()
 
+    def _prune_transcript(self) -> None:
+        """Drop the oldest transcript cards past _TRANSCRIPT_MAX_CHILDREN.
+
+        Skipped while the user is scrolled away from the bottom so history
+        reading is never disturbed; pruning resumes on the next mount.
+        """
+        try:
+            transcript = self.query_one("#transcript", VerticalScroll)
+        except NoMatches:
+            return
+        if not self._is_transcript_near_bottom():
+            return
+        overflow = len(transcript.children) - _TRANSCRIPT_MAX_CHILDREN
+        if overflow <= 0:
+            return
+        removed = 0
+        for child in list(transcript.children):
+            if removed >= overflow:
+                break
+            if child.id == "welcome-box":
+                continue
+            child.remove()
+            removed += 1
+
     def _post_system_note(self, text: str) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
         card = Static(Text(text, style="italic #8b949e"))
         transcript.mount(card)
         transcript.scroll_end(animate=False)
+        self._prune_transcript()
 
     def _apply_responsive_layout(self, size: Any = None) -> None:
         """Adapt sidebar/padding/welcome to the current terminal size.
@@ -945,8 +1007,12 @@ class ClichatTUI(App[None]):
         await super()._on_resize(event)
         self._apply_responsive_layout(size=event.size)
 
+    def _invalidate_token_cache(self) -> None:
+        """Force the sidebar context readout to re-tokenize on next refresh."""
+        self._tok_cache = None
+
     def _refresh_header_and_sidebar(self, *, screen_width: Optional[int] = None) -> None:
-        branch = get_git_branch(self.workspace_root)
+        branch = self._git_branch_cached()
         branch_part = f" ({branch})" if branch else ""
         model_name = self.active_model_path.name if self.active_model_path else "no model"
         speed_part = ""
@@ -978,9 +1044,16 @@ class ClichatTUI(App[None]):
             if self._session_lock.acquire(blocking=False):
                 try:
                     if self.session is not None:
-                        tok_info = self.session.count_tokens()
-                        used = tok_info.get("used", 0)
-                        total = tok_info.get("ctx_size", self.session.ctx_size) or 1
+                        # count_tokens() tokenizes the whole history; only
+                        # recompute when the message count changed (invalidated
+                        # explicitly on model swap / resume / compaction).
+                        msg_count = len(getattr(self.session, "messages", []) or [])
+                        if self._tok_cache is None or msg_count != self._tok_cache[0]:
+                            tok_info = self.session.count_tokens()
+                            used = tok_info.get("used", 0)
+                            total = tok_info.get("ctx_size", self.session.ctx_size) or 1
+                            self._tok_cache = (msg_count, used, total)
+                        _count, used, total = self._tok_cache
                         pct = min(100, int((used / total) * 100))
                         self.query_one("#side-ctx-label", Static).update(
                             f"{used:,} / {total:,} ({pct}%)"
@@ -1066,6 +1139,7 @@ class ClichatTUI(App[None]):
                 self.session = new_session
                 self.active_model_path = model_path
                 self.active_model_info = info
+                self._invalidate_token_cache()
                 loaded = True
         finally:
             with self._state_lock:
@@ -1079,15 +1153,47 @@ class ClichatTUI(App[None]):
         self._refresh_header_and_sidebar()
 
     def action_choose_model(self) -> None:
-        if self._busy or self._loading_model:
-            self._post_system_note("Wait for current generation to finish before switching models.")
+        if self._gate_busy("Wait for current generation to finish before switching models."):
             return
         models = self.manager.list_models()
         if not models:
             self._post_system_note(f"No GGUF models found in {self.manager.model_dir}")
             return
-        modal = ModelSelectModal(self.manager, models, self.active_model_path)
-        self.push_screen(modal, callback=self._on_modal_model_chosen)
+        # Label building (stat + GGUF header probe per model) is disk I/O;
+        # build the rows in a worker and open the modal when ready.
+        self._build_model_modal_rows(models)
+
+    @work(thread=True)
+    def _build_model_modal_rows(self, models: List[Path]) -> None:
+        active = self.active_model_path
+        entries: List[Tuple[Path, str]] = []
+        for m in models:
+            try:
+                size_gb = m.stat().st_size / (1024**3)
+            except OSError:
+                size_gb = 0.0
+            kind_info = probe_gguf_kind(m)
+            kind = kind_info.get("model_kind", "text")
+            badge = ""
+            if kind == "image":
+                badge = f" [image: {kind_info.get('image_arch') or 'sd'}]"
+            elif kind == "audio":
+                badge = " [audio]"
+            try:
+                is_active = bool(active is not None and m.resolve() == active.resolve())
+            except OSError:
+                is_active = False
+            label = (
+                f"{self.manager.display_name(m)} ({size_gb:.1f} GB){badge}"
+                + (" (active)" if is_active else "")
+            )
+            entries.append((m, label))
+        self._safe_call_from_thread(self._show_model_modal, entries)
+
+    def _show_model_modal(self, entries: List[Tuple[Path, str]]) -> None:
+        if self._unmounting:
+            return
+        self.push_screen(ModelSelectModal(entries), callback=self._on_modal_model_chosen)
 
     def _on_modal_model_chosen(self, chosen: Optional[Path]) -> None:
         if chosen is None:
@@ -1277,15 +1383,19 @@ class ClichatTUI(App[None]):
         if not raw:
             return
         composer = self.query_one("#composer", PromptTextArea)
-        composer.load_text("")
 
         if raw.startswith("/") and not raw.startswith("//"):
+            # Slash commands produce their own feedback; clear unconditionally.
+            composer.load_text("")
             self._handle_slash_command(raw)
             return
 
         if raw.startswith("//"):
             raw = raw[1:]
 
+        # Validation failures below keep the composer text so the user does
+        # not lose a typed message; the composer is cleared only once the
+        # turn is actually accepted.
         if self._loading_model:
             self._post_system_note("Model is still loading; please wait.")
             return
@@ -1303,6 +1413,8 @@ class ClichatTUI(App[None]):
             self._post_system_note(f"File attachment error: {exc}")
             return
 
+        composer.load_text("")
+
         transcript = self.query_one("#transcript", VerticalScroll)
         transcript.mount(UserMessageCard(display_text))
         if attached_files:
@@ -1314,12 +1426,20 @@ class ClichatTUI(App[None]):
         self._current_turn_card = turn_card
         transcript.mount(turn_card)
         transcript.scroll_end(animate=False)
+        self._prune_transcript()
 
         cancel_ev = threading.Event()
         with self._state_lock:
             self._busy = True
             self._cancel_event = cancel_ev
         self._run_turn_worker(expanded_text, turn_card, cancel_ev)
+
+    def _gate_busy(self, message: str = "Wait for current operation to finish.") -> bool:
+        """Post ``message`` and return True while a turn or model load runs."""
+        if self._busy or self._loading_model:
+            self._post_system_note(message)
+            return True
+        return False
 
     def _handle_slash_command(self, raw: str) -> None:
         parts = raw.split(maxsplit=1)
@@ -1350,8 +1470,7 @@ class ClichatTUI(App[None]):
             self._post_system_note("\n".join(lines))
             return
         if cmd == "/model":
-            if self._busy or self._loading_model:
-                self._post_system_note("Wait for current operation to finish.")
+            if self._gate_busy():
                 return
             if not arg:
                 self.action_choose_model()
@@ -1377,19 +1496,18 @@ class ClichatTUI(App[None]):
             self.action_toggle_sidebar()
             return
         if cmd == "/clear":
-            if self._busy or self._loading_model:
-                self._post_system_note("Wait for current operation to finish.")
+            if self._gate_busy():
                 return
             if self.session:
                 self.session.clear_history()
+            self._invalidate_token_cache()
             self._clear_transcript()
             self._refresh_header_and_sidebar()
             self._post_system_note("Conversation cleared.")
             self._autosave_tui_session()
             return
         if cmd == "/compact":
-            if self._busy or self._loading_model:
-                self._post_system_note("Wait for current operation to finish.")
+            if self._gate_busy():
                 return
             if self.session is None:
                 self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model.")
@@ -1401,8 +1519,7 @@ class ClichatTUI(App[None]):
             self._run_compact_worker()
             return
         if cmd == "/undo":
-            if self._busy or self._loading_model:
-                self._post_system_note("Wait for current operation to finish.")
+            if self._gate_busy():
                 return
             try:
                 with self._state_lock:
@@ -1414,19 +1531,24 @@ class ClichatTUI(App[None]):
             self._refresh_sidebar()
             return
         if cmd == "/diff":
-            if self._busy or self._loading_model:
-                self._post_system_note("Wait for current operation to finish.")
+            if self._gate_busy():
                 return
             with self._state_lock:
                 if not self.undo_stack:
                     self._post_system_note("No files modified in this session yet.")
                     return
-                diffs = "\n\n".join(rec.diff_text or rec.rel_path for rec in self.undo_stack[-5:])
+                shown = self.undo_stack[-5:]
+                diffs = "\n\n".join(rec.diff_text or rec.rel_path for rec in shown)
+                total = len(self.undo_stack)
+            if total > len(shown):
+                diffs += (
+                    f"\n\n(Showing last {len(shown)} of {total} modified files; "
+                    f"/undo reverts one step at a time.)"
+                )
             self._post_system_note(diffs)
             return
         if cmd == "/resume":
-            if self._busy or self._loading_model:
-                self._post_system_note("Wait for current operation to finish.")
+            if self._gate_busy():
                 return
             if arg:
                 self._resume_tui_session_arg(arg)
@@ -1548,7 +1670,8 @@ class ClichatTUI(App[None]):
                 named = self.tui_session_dir / f"{stem}.json"
                 if named.exists():
                     return named
-            return candidate if candidate.exists() else None
+            # candidate was already checked above and does not exist.
+            return None
         base_dir = self.tui_session_dir.resolve()
         resolved = (self.tui_session_dir / f"{cleaned}.json").resolve()
         if not resolved.is_relative_to(base_dir):
@@ -1556,14 +1679,29 @@ class ClichatTUI(App[None]):
         named = self.tui_session_dir / f"{cleaned}.json"
         return named if named.exists() else None
 
-    def _clear_transcript(self) -> None:
-        for child in list(self.query_one("#transcript", VerticalScroll).children):
-            if child.id != "welcome-box":
-                child.remove()
+    def _clear_transcript(self) -> List[Any]:
+        """Remove all transcript children except the welcome box.
+
+        Returns the pending ``AwaitRemove`` handles so async callers can
+        await them before mounting replacements (avoids old and new cards
+        overlapping for a frame).
+        """
+        transcript = self.query_one("#transcript", VerticalScroll)
+        return [
+            child.remove()
+            for child in list(transcript.children)
+            if child.id != "welcome-box"
+        ]
+
+    async def _clear_and_render_resumed(self, messages: List[Dict[str, Any]]) -> None:
+        """Await transcript removals, then render the resumed history."""
+        removals = self._clear_transcript()
+        if removals:
+            await asyncio.gather(*removals)
+        self._render_resumed_messages(messages)
 
     def action_resume_session(self) -> None:
-        if self._busy or self._loading_model:
-            self._post_system_note("Wait for current operation to finish.")
+        if self._gate_busy():
             return
         if self.session is None:
             self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model, then /resume.")
@@ -1594,8 +1732,7 @@ class ClichatTUI(App[None]):
         self._resume_tui_session(path)
 
     def _resume_tui_session(self, path: Path) -> None:
-        if self._busy or self._loading_model:
-            self._post_system_note("Wait for current operation to finish.")
+        if self._gate_busy():
             return
         if self.session is None:
             self._post_system_note("No model loaded yet. Press Ctrl+M to choose a model, then /resume.")
@@ -1671,9 +1808,13 @@ class ClichatTUI(App[None]):
             self.active_model_info = extracted
         with self._state_lock:
             self.undo_stack.clear()
-        self._clear_transcript()
+        self._invalidate_token_cache()
         messages = list(getattr(self.session, "messages", []) or []) if self.session else []
-        self._render_resumed_messages(messages)
+        # Clear + re-render as one awaited job so old cards are fully
+        # removed before the resumed history is mounted.
+        self._resume_render_task = asyncio.create_task(
+            self._clear_and_render_resumed(messages)
+        )
         self._refresh_header_and_sidebar()
         notes = [f"Resumed saved session {path.stem} ({len(messages)} messages)."]
         if info.get("recovered_from_backup"):
@@ -1757,6 +1898,7 @@ class ClichatTUI(App[None]):
         with self._state_lock:
             self._busy = False
             self._cancel_event = None
+        self._invalidate_token_cache()
         self._post_system_note(msg)
         self._refresh_header_and_sidebar()
         self._autosave_tui_session()
@@ -1782,13 +1924,11 @@ class ClichatTUI(App[None]):
                 self._pending_approval_event = ev
                 self._pending_approval_result = False
 
-            # Use bounded wait with periodic cancellation/unmount checks
+            # Show the prompt, then block until the UI resolves. Every cancel
+            # path (Ctrl+C stop, unmount) sets this same event with a False
+            # result, so a plain wait suffices -- no polling needed.
             self._safe_call_from_thread(self._show_permission_prompt, summary, preview)
-            while not ev.wait(timeout=0.1):
-                if cancel_event.is_set() or self._unmounting:
-                    with self._state_lock:
-                        self._pending_approval_event = None
-                    return False
+            ev.wait()
 
             with self._state_lock:
                 self._pending_approval_event = None
@@ -1825,6 +1965,9 @@ class ClichatTUI(App[None]):
                     on_content_delta=_on_content,
                     on_tool_start=_on_tool_start,
                     on_tool_end=_on_tool_end,
+                    # Appends here are safe to read concurrently via
+                    # _state_lock snapshots (CPython list.append is atomic);
+                    # UI mutation of this stack is gated on self._busy.
                     undo_stack=self.undo_stack,
                     cancel_event=cancel_event,
                 )
@@ -1858,6 +2001,7 @@ class ClichatTUI(App[None]):
         transcript.mount(card)
         if near_bottom:
             transcript.scroll_end(animate=False)
+        self._prune_transcript()
 
     def _finish_tool_card(self, approved: bool, output: str) -> None:
         if self._current_tool_card is not None:

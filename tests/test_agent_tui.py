@@ -2,7 +2,7 @@
 
 import asyncio
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -939,3 +939,174 @@ def test_tui_resume_restores_messages_and_reautosaves(tmp_path: Path) -> None:
 
     asyncio.run(_run())
 
+
+
+# ------------------------------- TUI polish pass: submit preservation, history, /diff, caches
+
+
+def _make_min_app(tmp_path: Path, fake_session=None) -> ClichatTUI:
+    """Minimal ClichatTUI with an explicit model so startup scan is skipped."""
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(exist_ok=True)
+    fake_gguf = model_dir / "fake-text.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 32)
+    if fake_session is None:
+        fake_session = MagicMock()
+        fake_session.ctx_size = 4096
+        fake_session.kv_type = "f16"
+        fake_session.last_stats = None
+        fake_session.count_tokens.return_value = {"used": 10, "ctx_size": 4096}
+        fake_session.messages = []
+    return ClichatTUI(
+        manager=ModelManager(model_dir),
+        workspace_root=tmp_path,
+        session_factory=lambda p: fake_session,
+        initial_model=fake_gguf,
+        tui_session_dir=tmp_path / "tui-sessions",
+    )
+
+
+def test_tui_submit_preserves_composer_text_when_rejected(tmp_path: Path) -> None:
+    from clichat.tui import PromptSubmitRequested
+
+    app = _make_min_app(tmp_path)
+
+    notes: list[str] = []
+    app._post_system_note = notes.append  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            composer.load_text("hello there")
+
+            # Model still loading: text is kept so the user does not retype it.
+            app._loading_model = True
+            app.on_prompt_submit_requested(PromptSubmitRequested("hello there"))
+            assert composer.text == "hello there"
+            assert any("still loading" in n for n in notes)
+
+            # Agent busy: text is kept as well.
+            app._loading_model = False
+            app._busy = True
+            app.on_prompt_submit_requested(PromptSubmitRequested("hello there"))
+            assert composer.text == "hello there"
+            assert any("currently running" in n for n in notes)
+
+            # Accepted submits still clear the composer (// escape stripped).
+            app._busy = False
+            assert app.session is not None
+            app.on_prompt_submit_requested(PromptSubmitRequested("//literal /cmd"))
+            assert composer.text == ""
+
+    asyncio.run(_run())
+
+
+def test_tui_prompt_history_keeps_draft_and_caps_size(tmp_path: Path) -> None:
+    app = _make_min_app(tmp_path)
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            composer.prompt_history[:] = ["first", "second"]
+
+            composer.load_text("draft in progress")
+            await pilot.press("up")
+            assert composer.text == "second"
+            await pilot.press("up")
+            assert composer.text == "first"
+            # Down walks back to the newest entry, then restores the draft.
+            await pilot.press("down")
+            assert composer.text == "second"
+            await pilot.press("down")
+            assert composer.text == "draft in progress"
+
+            # History is capped.
+            composer.prompt_history[:] = [f"m{i}" for i in range(composer._HISTORY_LIMIT + 5)]
+            composer.load_text("newest")
+            await pilot.press("enter")
+            assert len(composer.prompt_history) == composer._HISTORY_LIMIT
+            assert composer.prompt_history[-1] == "newest"
+
+    asyncio.run(_run())
+
+
+def test_tui_diff_notes_truncation(tmp_path: Path) -> None:
+    app = _make_min_app(tmp_path)
+
+    for i in range(7):
+        app.undo_stack.append(
+            FileChangeRecord(
+                path=tmp_path / f"f{i}.txt",
+                rel_path=f"f{i}.txt",
+                existed=False,
+                previous_content=None,
+                diff_text=f"diff {i}",
+                root=tmp_path,
+            )
+        )
+
+    notes: list[str] = []
+    app._post_system_note = notes.append  # type: ignore[method-assign]
+    app._handle_slash_command("/diff")
+    joined = "\n".join(notes)
+    assert "diff 6" in joined
+    assert "last 5 of 7" in joined
+
+
+def test_tui_token_cache_recomputes_only_on_change(tmp_path: Path) -> None:
+    fake_session = MagicMock()
+    fake_session.ctx_size = 4096
+    fake_session.kv_type = "f16"
+    fake_session.last_stats = None
+    fake_session.count_tokens.return_value = {"used": 10, "ctx_size": 4096}
+    fake_session.messages = []
+    app = _make_min_app(tmp_path, fake_session)
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            app._refresh_sidebar()
+            app._refresh_sidebar()
+            assert fake_session.count_tokens.call_count == 1
+
+            # A new message invalidates the cache by message count.
+            fake_session.messages.append({"role": "user", "content": "hi"})
+            app._refresh_sidebar()
+            assert fake_session.count_tokens.call_count == 2
+
+            # Explicit invalidation (model swap / resume) forces a recompute.
+            app._invalidate_token_cache()
+            app._refresh_sidebar()
+            assert fake_session.count_tokens.call_count == 3
+
+    asyncio.run(_run())
+
+
+def test_tui_branch_cache_avoids_subprocess_per_refresh(tmp_path: Path) -> None:
+    app = _make_min_app(tmp_path)
+
+    calls: list[str] = []
+
+    def _fake_branch(root: Path):
+        calls.append(str(root))
+        return "main"
+
+    async def _run() -> None:
+        import clichat.tui as tui_mod
+
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            with patch.object(tui_mod, "get_git_branch", side_effect=_fake_branch):
+                app._branch_cache = (0.0, None)
+                app._refresh_header_and_sidebar()
+                app._refresh_header_and_sidebar()
+                assert len(calls) == 1  # cached within the TTL window
+                app._branch_cache = (0.0, None)
+                app._refresh_header_and_sidebar()
+                assert len(calls) == 2  # expired -> recomputed
+
+    asyncio.run(_run())

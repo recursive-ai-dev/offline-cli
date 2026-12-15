@@ -18,6 +18,7 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import (
@@ -908,7 +909,7 @@ class ClichatTUI(App[None]):
         narrow = width < NARROW_LAYOUT_WIDTH
         try:
             sb = self.query_one("#sidebar")
-        except Exception:
+        except NoMatches:
             return
         if self._sidebar_override is None:
             sb.display = width >= SIDEBAR_AUTO_HIDE_WIDTH
@@ -1150,7 +1151,7 @@ class ClichatTUI(App[None]):
     def _slash_option_list(self) -> Optional[OptionList]:
         try:
             return self.query_one("#slash-suggestions", OptionList)
-        except Exception:
+        except NoMatches:
             return None
 
     def _slash_dropdown_visible(self) -> bool:
@@ -1894,7 +1895,7 @@ class ClichatTUI(App[None]):
     def on_key(self, event: events.Key) -> None:
         try:
             perm_visible = bool(self.query_one("#permission-bar").display)
-        except Exception:
+        except NoMatches:
             return
         if perm_visible:
             if event.key == "y":

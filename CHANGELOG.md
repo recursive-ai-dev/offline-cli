@@ -9,3 +9,6 @@
 ## Audit (follow-up)
 - `pip-audit`: only finding is transitive `diskcache 5.6.3` (PYSEC-2026-2447, no fixed release), pulled in by llama-cpp-python. clichat does not import it or enable llama's disk cache, so it is not reachable; revisit when a fix ships.
 - All other installed packages: no known vulnerabilities.
+
+## tui.py sweep
+- Narrowed three widget-lookup `except Exception` guards to `NoMatches` so real bugs are no longer swallowed. Remaining broad catches are intentional cleanup/defensive paths.

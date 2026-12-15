@@ -6,6 +6,16 @@
 - Packaging: pyproject/MANIFEST refreshed; wheel builds cleanly.
 - Verified: 225 tests pass, ruff clean, `pip check` clean.
 
+## Second production polish pass (2026-12-15)
+- KeyboardInterrupt-safe tool-turn rollback; malformed text tool-call args surface as `args_error` fed back to the model; tool-loop empty-finalize stop-note; agent undo retains its record on failure (`.git` guard on revert).
+- Efficiency: crash-recovery checkpoint fingerprinting (no redundant full-session rewrites); prompt tokens counted once per turn.
+- Bounded `ask` stdin/grammar/schema reads (4 MiB); pre-load `--tools-root` validation; stale config `rag_embed_model` no longer blocks plain chat; image parameter upper bounds + truly non-clobbering outputs.
+- Bench/batch per-model failure isolation (error rows/records, sweep continues); streamed + validated batch datasets with size/row caps; honest process-peak RSS labeling.
+- RAG corrupt-vector/DB tolerance, embedding bisection, `top_k` cap; GGUF header hardening.
+- Session semantic pre-validation with `.bak` recovery (version/roles/branches), load-time gates for model path and `tools_root`; config/preset/card range validation at load.
+- Packaging: dependency upper bounds everywhere, declared PyYAML, single-sourced version, atomic-write mode/symlink preservation, call-time paths, native-free REPL completion, safer `install.sh`/`update-paths.sh`.
+- Verified: 300 tests pass, ruff clean, `pip check` clean; wheel + sdist leak-free. Full detail in ROADMAP H8.
+
 ## Final polish pass (2026-12-15)
 - **RAG chunking**: `chunk_text_with_lines` no longer re-emits an identical
   chunk when blank-line trimming + overlap rewind reproduce the same range —

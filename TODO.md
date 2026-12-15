@@ -155,3 +155,38 @@ was already handled. Status per item below; new coverage lives in
   concurrent pass-2 tests, also green under `python -O`), ruff clean, `pip check` clean,
   `pip-audit` — no known vulnerabilities; wheel/sdist rebuild clean;
   editable reinstall + `clichat --version/--help/list` smoke-tested.
+
+## Second production polish pass (2026-12-15) — closing record
+
+Three independent logic-chain audits (CLI/chat/tools, RAG/bench/image,
+packaging/config/sessions) plus a recursive re-sweep of the anchor
+(`main.py`) and the top chains. Implemented: KeyboardInterrupt-safe
+tool-turn rollback; malformed text tool-call args → `args_error`; tool-loop
+empty-finalize stop-note; crash-checkpoint fingerprinting (no redundant
+rewrites); single prompt-token counting; bounded `ask` stdin/grammar/schema
+reads; pre-load `--tools-root` validation; stale config `rag_embed_model`
+tolerance; agent undo retention + `.git` revert guard; bench/batch
+per-model failure isolation with streamed, validated, capped datasets;
+image parameter upper bounds + non-clobbering exclusive outputs; RAG
+corrupt-vector/DB tolerance + embedding bisection + `top_k` cap; GGUF
+header bounds; session semantic pre-validation with `.bak` recovery +
+version/branch/model/tools_root load gates; config/preset/card range
+validation; dependency upper bounds + declared PyYAML; version
+single-sourcing; atomic-write mode/symlink preservation; call-time paths;
+native-free terminal completion; case-insensitive `.GGUF` discovery;
+deterministic prompt profiles; `install.sh` venv probe + native-failure
+exit; `update-paths.sh` USB-transport + post-mount verification and
+full top-level-file checking. 63 new tests in
+`tests/test_polish_pass2.py`. Full detail in ROADMAP.md H8 and CHANGELOG.md.
+
+- Verification: **300 passed** (225 base + 12 final-polish + 63 pass-2),
+  ruff clean, `pip check` clean, `pip-audit` — only the known transitive
+  `diskcache` finding (no fix release; unreachable from clichat);
+  wheel (37 files) + sdist (67 entries) rebuild leak-free; live
+  `--version/--help/list/config --path` smoke-tested; `import clichat.main`
+  loads no native libraries.
+- Deliberately deferred (see ROADMAP H8): streaming RAG build into SQLite
+  in bounded batches; SD-to-extra-only packaging; session-file size caps;
+  embedding-model instance caching. Long-line chunk splitting was
+  evaluated and reverted — it breaks the chunker's unique-range invariant
+  (`tests/test_final_polish.py`).

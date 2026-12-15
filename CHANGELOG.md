@@ -5,3 +5,7 @@
 - Air-gap hardening (no socket/multiprocessing; see TODO.md).
 - Packaging: pyproject/MANIFEST refreshed; wheel builds cleanly.
 - Verified: 225 tests pass, ruff clean, `pip check` clean.
+
+## Audit (follow-up)
+- `pip-audit`: only finding is transitive `diskcache 5.6.3` (PYSEC-2026-2447, no fixed release), pulled in by llama-cpp-python. clichat does not import it or enable llama's disk cache, so it is not reachable; revisit when a fix ships.
+- All other installed packages: no known vulnerabilities.

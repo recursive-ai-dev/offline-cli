@@ -137,15 +137,70 @@ def _default_cfg_for_arch(image_arch: Optional[str]) -> float:
     return 7.0
 
 
+# Upper bounds for diffusion parameters: accidental huge values otherwise
+# reach the native backend and OOM/hang the process instead of failing
+# cleanly at validation time. Generous vs. any sane CPU generation.
+_MAX_IMAGE_DIMENSION = 4096
+_MAX_IMAGE_PIXELS = 8_388_608
+_MAX_IMAGE_STEPS = 200
+_MAX_IMAGE_BATCH_COUNT = 16
+_MAX_IMAGE_SCALE = 50.0
+_MIN_CLIP_SKIP = -1
+_MAX_CLIP_SKIP = 24
+
+
 def _validate_dimension(value: int, label: str) -> int:
     """Validate an image width/height in pixel space."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{label} must be an integer")
     if value <= 0:
         raise ValueError(f"{label} must be a positive integer")
+    if value > _MAX_IMAGE_DIMENSION:
+        raise ValueError(f"{label} must be at most {_MAX_IMAGE_DIMENSION} (got {value})")
     if value % 8 != 0:
         raise ValueError(f"{label} must be a multiple of 8 (got {value})")
     return int(value)
+
+
+def _validate_pixel_count(width: int, height: int) -> None:
+    if width * height > _MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"Image size {width}x{height} exceeds the maximum of "
+            f"{_MAX_IMAGE_PIXELS} pixels; reduce width/height"
+        )
+
+
+def _validate_steps(value: int) -> int:
+    if isinstance(value, bool) or int(value) < 1:
+        raise ValueError("steps must be a positive integer")
+    if int(value) > _MAX_IMAGE_STEPS:
+        raise ValueError(f"steps must be at most {_MAX_IMAGE_STEPS} (got {value})")
+    return int(value)
+
+
+def _validate_batch_count(value: int) -> int:
+    if isinstance(value, bool) or int(value) < 1:
+        raise ValueError("batch_count must be at least 1")
+    if int(value) > _MAX_IMAGE_BATCH_COUNT:
+        raise ValueError(f"batch_count must be at most {_MAX_IMAGE_BATCH_COUNT} (got {value})")
+    return int(value)
+
+
+def _validate_scale(value: float, label: str) -> float:
+    if not _is_finite_number(value) or float(value) < 0.0:
+        raise ValueError(f"{label} must be a finite non-negative number")
+    if float(value) > _MAX_IMAGE_SCALE:
+        raise ValueError(f"{label} must be at most {_MAX_IMAGE_SCALE:g} (got {value})")
+    return float(value)
+
+
+def _validate_clip_skip(value: int) -> int:
+    clipped = int(value)
+    if clipped < _MIN_CLIP_SKIP or clipped > _MAX_CLIP_SKIP:
+        raise ValueError(
+            f"clip_skip must be between {_MIN_CLIP_SKIP} and {_MAX_CLIP_SKIP} (got {value})"
+        )
+    return clipped
 
 
 def _validate_optional_local_path(raw: Optional[str], label: str, *, expect_dir: bool = False) -> str:
@@ -201,13 +256,27 @@ def _resolve_output_targets(
             f"Unsupported image extension '{ext}'. Use one of: {', '.join(sorted(supported_exts))}"
         )
 
-    if batch_count == 1:
-        return [expanded]
+    def _uniquified(candidate: Path, taken: List[Path]) -> Path:
+        counter = 2
+        while candidate.exists() or candidate in taken:
+            candidate = expanded.with_name(
+                f"{candidate.stem}_{counter}{candidate.suffix}"
+                if candidate != expanded
+                else f"{expanded.stem}_{counter}{expanded.suffix}"
+            )
+            counter += 1
+        return candidate
 
-    return [
-        expanded.with_name(f"{expanded.stem}_{idx + 1}{expanded.suffix}")
-        for idx in range(batch_count)
-    ]
+    if batch_count == 1:
+        # Explicit paths are non-clobbering too: an existing file at the
+        # requested path is preserved and a _2/_3 sibling is used instead.
+        return [_uniquified(expanded, [])]
+
+    targets: List[Path] = []
+    for idx in range(batch_count):
+        candidate = expanded.with_name(f"{expanded.stem}_{idx + 1}{expanded.suffix}")
+        targets.append(_uniquified(candidate, targets))
+    return targets
 
 
 def _save_image_atomic(image: Any, target_path: Path) -> Path:
@@ -240,9 +309,32 @@ def _save_image_atomic(image: Any, target_path: Path) -> Path:
             to_save.save(tmp, format=pil_fmt)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(tmp_path, target_path)
+        # Exclusive publish: link(2) atomically fails if the destination
+        # appeared during generation, in which case retry at the next
+        # _2/_3 sibling instead of clobbering the racing file. Fall back
+        # to replace only where hard links are unavailable.
+        published = target_path
+        for _attempt in range(1000):
+            try:
+                os.link(tmp_path, published)
+                break
+            except FileExistsError:
+                stem = target_path.stem
+                suffix = target_path.suffix
+                counter = 2
+                candidate = target_path.with_name(f"{stem}_{counter}{suffix}")
+                while candidate.exists():
+                    counter += 1
+                    candidate = target_path.with_name(f"{stem}_{counter}{suffix}")
+                published = candidate
+            except OSError:
+                os.replace(tmp_path, published)
+                break
+        else:  # pragma: no cover - 1000 collisions is pathological
+            raise FileExistsError(f"Could not find a free output path near {target_path}")
+        tmp_path.unlink(missing_ok=True)
         _fsync_dir(target_path.parent)
-        return target_path
+        return published
     except BaseException:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -255,10 +347,11 @@ def _parse_size_spec(spec: str) -> Tuple[int, int]:
     if "x" not in cleaned:
         raise ValueError("Size must use WxH format (e.g. 512x512)")
     w_raw, h_raw = cleaned.split("x", 1)
-    if not w_raw.strip().isdigit() or not h_raw.strip().isdigit():
+    if not (w_raw.strip().isascii() and w_raw.strip().isdigit()) or not (h_raw.strip().isascii() and h_raw.strip().isdigit()):
         raise ValueError("Width and height must be positive integers (e.g. 512x512)")
     width = _validate_dimension(int(w_raw.strip()), "width")
     height = _validate_dimension(int(h_raw.strip()), "height")
+    _validate_pixel_count(width, height)
     return width, height
 
 
@@ -403,8 +496,7 @@ class ImageSession:
         return kwargs
 
     def _load_model(self) -> None:
-        _require_image_backend()
-        assert StableDiffusion is not None
+        _require_image_backend()  # raises unless StableDiffusion is available
         if self.is_standalone_diffusion and not (
             self.vae_path
             or self.taesd_path
@@ -498,21 +590,15 @@ class ImageSession:
         return w, h
 
     def set_steps(self, value: int) -> int:
-        if isinstance(value, bool) or int(value) < 1:
-            raise ValueError("steps must be a positive integer")
-        self.steps = int(value)
+        self.steps = _validate_steps(value)
         return self.steps
 
     def set_cfg_scale(self, value: float) -> float:
-        if not _is_finite_number(value) or float(value) < 0.0:
-            raise ValueError("cfg_scale must be a finite non-negative number")
-        self.cfg_scale = float(value)
+        self.cfg_scale = _validate_scale(value, "cfg_scale")
         return self.cfg_scale
 
     def set_guidance(self, value: float) -> float:
-        if not _is_finite_number(value) or float(value) < 0.0:
-            raise ValueError("guidance must be a finite non-negative number")
-        self.guidance = float(value)
+        self.guidance = _validate_scale(value, "guidance")
         return self.guidance
 
     def set_sampler(self, value: str) -> str:
@@ -567,13 +653,11 @@ class ImageSession:
         return self.threads
 
     def set_clip_skip(self, value: int) -> int:
-        self.clip_skip = int(value)
+        self.clip_skip = _validate_clip_skip(value)
         return self.clip_skip
 
     def set_batch_count(self, value: int) -> int:
-        if int(value) < 1:
-            raise ValueError("batch_count must be at least 1")
-        self.batch_count = int(value)
+        self.batch_count = _validate_batch_count(value)
         return self.batch_count
 
     def set_strength(self, value: float) -> float:
@@ -646,21 +730,16 @@ class ImageSession:
         eff_neg = self.negative_prompt if negative_prompt is None else str(negative_prompt)
         eff_w = self.width if width is None else _validate_dimension(int(width), "width")
         eff_h = self.height if height is None else _validate_dimension(int(height), "height")
-        eff_steps = self.steps if steps is None else int(steps)
-        if isinstance(steps, bool) or eff_steps < 1:
-            raise ValueError("steps must be a positive integer")
+        eff_steps = self.steps if steps is None else _validate_steps(steps)
+        _validate_pixel_count(eff_w, eff_h)
         if cfg_scale is None:
             eff_cfg = self.cfg_scale
         else:
-            if not _is_finite_number(cfg_scale) or float(cfg_scale) < 0.0:
-                raise ValueError("cfg_scale must be a finite non-negative number")
-            eff_cfg = float(cfg_scale)
+            eff_cfg = _validate_scale(cfg_scale, "cfg_scale")
         if guidance is None:
             eff_guidance = self.guidance
         else:
-            if not _is_finite_number(guidance) or float(guidance) < 0.0:
-                raise ValueError("guidance must be a finite non-negative number")
-            eff_guidance = float(guidance)
+            eff_guidance = _validate_scale(guidance, "guidance")
         if sample_method is None:
             eff_sampler = self.sample_method
         else:
@@ -681,10 +760,8 @@ class ImageSession:
                 raise ValueError(
                     f"Unsupported scheduler '{scheduler}'. Choose from: {', '.join(IMAGE_SCHEDULERS)}"
                 )
-        eff_clip_skip = self.clip_skip if clip_skip is None else int(clip_skip)
-        eff_batch = self.batch_count if batch_count is None else int(batch_count)
-        if isinstance(batch_count, bool) or eff_batch < 1:
-            raise ValueError("batch_count must be at least 1")
+        eff_clip_skip = self.clip_skip if clip_skip is None else _validate_clip_skip(clip_skip)
+        eff_batch = self.batch_count if batch_count is None else _validate_batch_count(batch_count)
         if strength is None:
             eff_strength = self.strength
         else:

@@ -16,6 +16,11 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 from ._llama_compat import read_perf_timings, reset_perf_timings, safe_detokenize, safe_tokenize
 from .chat import _REAL_LLAMA_CLS, ChatSession
 
+# Dataset safety caps: a batch file is user-supplied local data, but an
+# accidental multi-GB paste should fail cleanly instead of OOM-ing.
+_MAX_DATASET_BYTES = 128 * 1024 * 1024
+_MAX_DATASET_ROWS = 50_000
+
 
 def read_memory_metrics() -> Dict[str, int]:
     """Read current RSS and peak RSS (HWM) in bytes on the local machine."""
@@ -109,21 +114,46 @@ def run_model_benchmark(
                     )
                 mem_before = read_memory_metrics()
                 t_load_start = time.perf_counter()
-                session = ChatSession(
-                    model_path=str(model_path),
-                    ctx_size=ctx_size,
-                    threads=threads,
-                    threads_batch=threads_batch,
-                    batch_size=batch_size,
-                    ubatch_size=ubatch_size,
-                    mlock=mlock,
-                    flash_attn=flash_attn,
-                    numa=numa,
-                    kv_type=kv_type,
-                    temperature=0.0,
-                    seed=42,
-                    ctx_policy="trim",
-                )
+                try:
+                    session = ChatSession(
+                        model_path=str(model_path),
+                        ctx_size=ctx_size,
+                        threads=threads,
+                        threads_batch=threads_batch,
+                        batch_size=batch_size,
+                        ubatch_size=ubatch_size,
+                        mlock=mlock,
+                        flash_attn=flash_attn,
+                        numa=numa,
+                        kv_type=kv_type,
+                        temperature=0.0,
+                        seed=42,
+                        ctx_policy="trim",
+                    )
+                except Exception as e:
+                    # One unloadable model/config must not abort the whole
+                    # sweep and discard earlier rows: record an error row
+                    # (same schema) and continue with the next config.
+                    load_s = time.perf_counter() - t_load_start
+                    mem_after = read_memory_metrics()
+                    results.append({
+                        "model": model_path.name,
+                        "model_path": str(model_path),
+                        "ctx_size": ctx_size,
+                        "threads": threads,
+                        "kv_type": kv_type,
+                        "load_s": load_s,
+                        "prompt_tokens": 0,
+                        "gen_tokens": 0,
+                        "pp_tok_s": 0.0,
+                        "tg_tok_s": 0.0,
+                        "ttft_s": 0.0,
+                        "rss_delta_bytes": 0,
+                        "peak_rss_bytes": mem_after["peak_rss_bytes"],
+                        "process_peak_rss_bytes": mem_after["peak_rss_bytes"],
+                        "error": str(e),
+                    })
+                    continue
                 load_s = time.perf_counter() - t_load_start
 
                 pp_speeds: List[float] = []
@@ -198,7 +228,10 @@ def run_model_benchmark(
                     "tg_tok_s": sum(tg_speeds) / len(tg_speeds) if tg_speeds else 0.0,
                     "ttft_s": sum(ttfts) / len(ttfts) if ttfts else 0.0,
                     "rss_delta_bytes": max(0, mem_after["current_rss_bytes"] - mem_before["current_rss_bytes"]),
+                    # VmHWM is the *process* high-water mark (never decreases);
+                    # keep peak_rss_bytes for compat, label it honestly.
                     "peak_rss_bytes": mem_after["peak_rss_bytes"],
+                    "process_peak_rss_bytes": mem_after["peak_rss_bytes"],
                     "error": error_msg,
                 })
 
@@ -210,33 +243,62 @@ def load_batch_dataset(input_path: Path) -> List[Dict[str, Any]]:
     expanded = input_path.expanduser()
     if not expanded.is_file():
         raise FileNotFoundError(f"Dataset file not found: {expanded}")
+    if expanded.stat().st_size > _MAX_DATASET_BYTES:
+        raise ValueError(
+            f"Dataset exceeds {_MAX_DATASET_BYTES // (1024 * 1024)} MiB size limit: {expanded.name}"
+        )
 
     suffix = expanded.suffix.lower()
     rows: List[Dict[str, Any]] = []
 
+    def _append_row(row: Dict[str, Any]) -> None:
+        if len(rows) >= _MAX_DATASET_ROWS:
+            raise ValueError(
+                f"Dataset exceeds maximum of {_MAX_DATASET_ROWS} rows: {expanded.name}"
+            )
+        rows.append(row)
+
     if suffix == ".jsonl":
-        for line_no, line in enumerate(expanded.read_text(encoding="utf-8").splitlines(), 1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except Exception as e:
-                raise ValueError(f"Invalid JSON on line {line_no} of {expanded.name}: {e}") from e
-            if not isinstance(obj, dict) or not isinstance(obj.get("prompt"), str):
-                raise ValueError(f"Line {line_no} must be a JSON object with a string 'prompt'")
-            rows.append({
-                "id": str(obj.get("id") if obj.get("id") is not None else len(rows) + 1),
-                "prompt": obj["prompt"],
-                "system": obj.get("system") if isinstance(obj.get("system"), str) else None,
-                "char": obj.get("char") if isinstance(obj.get("char"), str) else None,
-                "max_tokens": (
-                    int(obj["max_tokens"])
-                    if isinstance(obj.get("max_tokens"), int) and not isinstance(obj["max_tokens"], bool)
-                    else None
-                ),
-                "expected": str(obj["expected"]) if obj.get("expected") is not None else "",
-            })
+        with expanded.open("r", encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, 1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except Exception as e:
+                    raise ValueError(f"Invalid JSON on line {line_no} of {expanded.name}: {e}") from e
+                if (
+                    not isinstance(obj, dict)
+                    or not isinstance(obj.get("prompt"), str)
+                    or not obj["prompt"].strip()
+                ):
+                    raise ValueError(
+                        f"Line {line_no} must be a JSON object with a non-empty string 'prompt'"
+                    )
+                for opt_key in ("system", "char"):
+                    if obj.get(opt_key) is not None and not isinstance(obj.get(opt_key), str):
+                        raise ValueError(f"Line {line_no}: '{opt_key}' must be a string")
+                row_max: Optional[int] = None
+                if obj.get("max_tokens") is not None:
+                    raw_max_obj = obj["max_tokens"]
+                    if (
+                        not isinstance(raw_max_obj, int)
+                        or isinstance(raw_max_obj, bool)
+                        or raw_max_obj <= 0
+                    ):
+                        raise ValueError(
+                            f"Line {line_no}: 'max_tokens' must be a positive integer"
+                        )
+                    row_max = int(raw_max_obj)
+                _append_row({
+                    "id": str(obj.get("id") if obj.get("id") is not None else len(rows) + 1),
+                    "prompt": obj["prompt"],
+                    "system": obj.get("system"),
+                    "char": obj.get("char"),
+                    "max_tokens": row_max,
+                    "expected": str(obj["expected"]) if obj.get("expected") is not None else "",
+                })
     elif suffix == ".csv":
         with expanded.open("r", encoding="utf-8", newline="") as fh:
             reader = csv.DictReader(fh)
@@ -247,8 +309,8 @@ def load_batch_dataset(input_path: Path) -> List[Dict[str, Any]]:
                 if not prompt_val:
                     continue
                 raw_max = (row.get("max_tokens") or "").strip()
-                row_max = int(raw_max) if raw_max.isdigit() and int(raw_max) > 0 else None
-                rows.append({
+                row_max = int(raw_max) if raw_max.isascii() and raw_max.isdigit() and int(raw_max) > 0 else None
+                _append_row({
                     "id": (row.get("id") or "").strip() or str(idx),
                     "prompt": prompt_val,
                     "system": (row.get("system") or "").strip() or None,
@@ -285,29 +347,53 @@ def run_batch_evaluation(
     base_char = settings.get("char")
 
     for model_path in model_paths:
-        session = ChatSession(
-            model_path=str(model_path),
-            ctx_size=settings["ctx_size"],
-            threads=settings["threads"],
-            threads_batch=settings["threads_batch"],
-            batch_size=settings["batch_size"],
-            ubatch_size=settings["ubatch_size"],
-            mlock=settings["mlock"],
-            flash_attn=flash_attn_override,
-            numa=settings["numa"],
-            kv_type=settings["kv_type"],
-            temperature=settings["temperature"],
-            top_p=settings["top_p"],
-            top_k=settings["top_k"],
-            min_p=settings["min_p"],
-            repeat_penalty=settings["repeat_penalty"],
-            max_tokens=settings["max_tokens"],
-            seed=fixed_seed,
-            system_prompt=base_system,
-            char_prompt=base_char,
-            chat_format=settings.get("chat_format"),
-            ctx_policy=settings["ctx_policy"],
-        )
+        try:
+            session = ChatSession(
+                model_path=str(model_path),
+                ctx_size=settings["ctx_size"],
+                threads=settings["threads"],
+                threads_batch=settings["threads_batch"],
+                batch_size=settings["batch_size"],
+                ubatch_size=settings["ubatch_size"],
+                mlock=settings["mlock"],
+                flash_attn=flash_attn_override,
+                numa=settings["numa"],
+                kv_type=settings["kv_type"],
+                temperature=settings["temperature"],
+                top_p=settings["top_p"],
+                top_k=settings["top_k"],
+                min_p=settings["min_p"],
+                repeat_penalty=settings["repeat_penalty"],
+                max_tokens=settings["max_tokens"],
+                seed=fixed_seed,
+                system_prompt=base_system,
+                char_prompt=base_char,
+                chat_format=settings.get("chat_format"),
+                ctx_policy=settings["ctx_policy"],
+            )
+        except Exception as e:
+            # One unloadable model must not discard records already produced
+            # for earlier models: emit a schema-compatible error record per
+            # dataset row, report progress, and move on to the next model.
+            for row in dataset:
+                record = {
+                    "id": row["id"],
+                    "model": model_path.name,
+                    "seed": fixed_seed,
+                    "prompt": row["prompt"],
+                    "expected": row["expected"],
+                    "response": "",
+                    "completion_tokens": 0,
+                    "ttft_s": 0.0,
+                    "tokens_per_sec": 0.0,
+                    "total_time_s": 0.0,
+                    "error": str(e),
+                }
+                results.append(record)
+                completed += 1
+                if on_progress is not None:
+                    on_progress(completed, total_runs, record)
+            continue
         try:
             for row in dataset:
                 row_system = row["system"] if row["system"] is not None else base_system

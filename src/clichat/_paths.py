@@ -28,6 +28,15 @@ def _env_path(name: str) -> Optional[Path]:
     return Path(raw).expanduser() if raw else None
 
 
+def _xdg_path(name: str) -> Optional[Path]:
+    """XDG base-dir vars: per spec, relative values must be ignored."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else None
+
+
 def clichat_home() -> Optional[Path]:
     """Return the ``CLICHAT_HOME`` override root, or None when unset."""
     return _env_path("CLICHAT_HOME")
@@ -38,7 +47,7 @@ def data_dir() -> Path:
     home = clichat_home()
     if home is not None:
         return home
-    xdg = _env_path("XDG_DATA_HOME")
+    xdg = _xdg_path("XDG_DATA_HOME")
     if xdg is not None:
         return xdg / "clichat"
     return Path.home() / ".local" / "share" / "clichat"
@@ -49,7 +58,7 @@ def config_dir() -> Path:
     home = clichat_home()
     if home is not None:
         return home
-    xdg = _env_path("XDG_CONFIG_HOME")
+    xdg = _xdg_path("XDG_CONFIG_HOME")
     if xdg is not None:
         return xdg / "clichat"
     return Path.home() / ".config" / "clichat"

@@ -202,8 +202,10 @@ def complete_candidates(
     image_mode: bool = False,
 ) -> List[str]:
     """Compute context-aware completion candidates for the interactive chat prompt."""
-    from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS
-
+    # NOTE: no image_gen import here — plain-chat Tab completion must never
+    # pull in the native stable-diffusion/llama libraries (the REPL is the
+    # documented fallback when those cannot load). The image import happens
+    # inside the image_mode branch below, only when actually needed.
     stripped_left = line_buffer.lstrip()
     if not stripped_left.startswith("/"):
         if not image_mode and text.startswith("@") and len(text) >= 1:
@@ -222,6 +224,8 @@ def complete_candidates(
     arg_index = len(tokens) if ends_with_space else len(tokens) - 1
 
     if image_mode:
+        from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS
+
         if cmd == "/set":
             if arg_index == 1:
                 return [k for k in IMAGE_SET_PARAM_KEYS if k.startswith(text)]
@@ -253,11 +257,21 @@ def complete_candidates(
             if subkey in ("chat_format", "format"):
                 return [fmt for fmt in COMMON_CHAT_FORMATS if fmt.startswith(text)]
             if subkey == "kv_type":
-                return [k for k in _runtime_settings.KV_TYPES if k.startswith(text.lower())]
+                # Static names only: KV_TYPES lazily imports llama.cpp enums.
+                return [
+                    k
+                    for k in ("f16", "q8_0", "q4_0")
+                    if k in _runtime_settings._KV_TYPE_NAMES and k.startswith(text.lower())
+                ]
             if subkey == "ctx_policy":
                 return [p for p in CTX_POLICIES if p.startswith(text.lower())]
             if subkey == "numa":
-                return [n for n in _runtime_settings.NUMA_MODES if n.startswith(text.lower())]
+                # Static names only: NUMA_MODES lazily imports llama.cpp.
+                return [
+                    n
+                    for n in _runtime_settings._NUMA_MODE_NAMES
+                    if n.startswith(text.lower())
+                ]
             if subkey in ("markdown", "md", "speed", "mlock"):
                 return [v for v in ("on", "off") if v.startswith(text.lower())]
         return []

@@ -86,7 +86,8 @@ class ToolLoopMixin:
         cancellation/time budget, and partial-commit (stop note) on mid-turn
         context overflow rather than rolling back the whole turn.
         """
-        assert self.llm is not None
+        if self.llm is None:
+            raise RuntimeError("Cannot run tool loop: no model is loaded")
         native_tools = model_supports_native_tools(self.llm)
         sandbox_root = (tools_root or self.tools_root).expanduser().resolve()
         convo = [dict(m) for m in working_messages]
@@ -278,7 +279,7 @@ class ToolLoopMixin:
 
                 # Record call for loop detection (H4a)
                 call_sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
-                outcome_hash = hashlib.md5(
+                outcome_hash = hashlib.sha256(
                     output.encode("utf-8", errors="replace")
                 ).hexdigest()[:16]
                 round_call_sigs.append(call_sig)
@@ -461,7 +462,10 @@ class ToolLoopMixin:
                 on_content_delta=on_content_delta,
                 transcript_out=transcript,
             )
-        except Exception:
+        except BaseException:
+            # KeyboardInterrupt (e.g. Ctrl-C during approval) must roll back
+            # exactly like other failures; otherwise a dangling user turn is
+            # left in history and pending attachments look consumed.
             self.messages = saved_messages
             self._sync_active_branch()
             raise

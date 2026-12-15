@@ -67,6 +67,8 @@ def _is_finite_number(value: Any) -> bool:
 
 def _normalize_kv_type(value: str) -> str:
     """Validate and normalize KV cache type."""
+    if not isinstance(value, str):
+        raise ValueError(f"Unsupported kv_type '{value}'. Choose from: f16, q8_0, q4_0")
     cleaned = value.strip().lower()
     if cleaned not in _KV_TYPE_NAMES:
         raise ValueError(f"Unsupported kv_type '{value}'. Choose from: f16, q8_0, q4_0")
@@ -75,6 +77,10 @@ def _normalize_kv_type(value: str) -> str:
 
 def _normalize_ctx_policy(value: str) -> str:
     """Validate and normalize context overflow policy."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Unsupported ctx_policy '{value}'. Choose from: error, trim, compact"
+        )
     cleaned = value.strip().lower()
     if cleaned not in CTX_POLICIES:
         raise ValueError(

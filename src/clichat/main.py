@@ -41,6 +41,7 @@ from .cli_helpers import (
     _resolve_model_dir,
     _select_initial_model,
     _stdin_has_real_fd,
+    _validate_tools_root,
 )
 from .cli_slash_chat import _dispatch_user_input as _dispatch_user_input
 from .cli_slash_chat import _handle_attach as _handle_attach
@@ -526,7 +527,7 @@ def bench_command(
     table.add_column("tg tok/s", justify="right", style="green")
     table.add_column("TTFT", justify="right")
     table.add_column("Load", justify="right")
-    table.add_column("Peak RSS", justify="right")
+    table.add_column("Peak RSS (proc.)", justify="right")
 
     had_error = False
     for r in rows:
@@ -838,6 +839,11 @@ def chat(
         if _is_cli_explicit(ctx, "tools_root")
         else resolved.get("tools_root")
     )
+    if effective_tools:
+        # Fail fast on a bad workspace before paying the model-load cost.
+        effective_tools_root = _validate_tools_root(
+            effective_tools_root or Path.cwd(), console
+        )
 
     effective_dir = _resolve_model_dir(model_dir, ctx, config)
     manager = get_model_manager(effective_dir)
@@ -852,12 +858,20 @@ def chat(
             raise typer.Exit(1)
 
     embed_model_path: Optional[str] = None
-    if effective_embed_model is not None:
+    embed_explicit = _is_cli_explicit(ctx, "embed_model")
+    if effective_embed_model is not None and (effective_index is not None or embed_explicit):
+        # A config-only rag_embed_model must not block plain chat startup
+        # when RAG is inactive; an explicit --embed-model still fails fast.
         try:
             embed_model_path = str(manager.resolve_model(str(effective_embed_model)))
         except (ValueError, FileNotFoundError) as e:
-            console.print(f"[red]{escape(str(e))}[/red]")
-            raise typer.Exit(1)
+            if embed_explicit:
+                console.print(f"[red]{escape(str(e))}[/red]")
+                raise typer.Exit(1)
+            console.print(
+                f"[yellow]Configured rag_embed_model unavailable ({escape(str(e))}); "
+                f"falling back to the index/active-model embedder[/yellow]"
+            )
 
     char_prompt, _, greeting_info = _resolve_initial_prompts(
         ctx=ctx, settings=resolved, charfile=charfile, diag=console
@@ -973,7 +987,9 @@ def chat(
             while True:
                 if state["is_image"]:
                     img_sess = state["image_session"]
-                    assert img_sess is not None
+                    if img_sess is None:  # invariant guard (asserts vanish under -O)
+                        console.print("[red]No image session is active; exiting.[/red]")
+                        break
                     try:
                         user_input = _lazy("read_chat_input")(console, prompt_label="Prompt")
                     except (KeyboardInterrupt, EOFError):
@@ -994,7 +1010,9 @@ def chat(
                         state["chat_session"] = _enter_chat_session(switch_path, show_recovery=False)
                 else:
                     chat_sess = state["chat_session"]
-                    assert chat_sess is not None
+                    if chat_sess is None:  # invariant guard (asserts vanish under -O)
+                        console.print("[red]No chat session is active; exiting.[/red]")
+                        break
                     try:
                         user_input = _lazy("read_chat_input")(console)
                     except (KeyboardInterrupt, EOFError):
@@ -1248,6 +1266,10 @@ def ask(
             err_console.print(f"[red]RAG lookup failed:[/red] {escape(str(e))}")
             raise typer.Exit(1)
 
+    if tools:
+        # Validate before the expensive model load.
+        tools_root = _validate_tools_root(tools_root or Path.cwd(), err_console)
+
     chat_session = _build_session_from_settings(
         model_path=model_path,
         settings=resolved,
@@ -1259,7 +1281,7 @@ def ask(
     try:
         with chat_session:
             if tools:
-                eff_root = (tools_root or Path.cwd()).expanduser().resolve()
+                eff_root = tools_root
                 reply = chat_session.complete_with_tools(
                     full_prompt,
                     max_tokens=resolved["max_tokens"],

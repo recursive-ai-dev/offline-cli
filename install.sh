@@ -49,6 +49,7 @@ DO_DEV=1
 DO_TEST=0
 WITH_SYSTEM=0
 ASSUME_YES=0
+NATIVE_FAILED=0
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
@@ -96,16 +97,18 @@ update_system_packages() {
   # shellcheck disable=SC2016  # $SUDO intentionally word-split
   local SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
   if command -v apt-get >/dev/null 2>&1; then
-    $SUDO apt-get update && $SUDO apt-get upgrade -y
+    $SUDO apt-get update || warn "apt-get update failed (offline?); continuing"
+    $SUDO apt-get upgrade -y || warn "apt-get upgrade failed; continuing"
     $SUDO apt-get install -y build-essential cmake || warn "build tools install failed"
   elif command -v dnf >/dev/null 2>&1; then
-    $SUDO dnf upgrade -y
+    $SUDO dnf upgrade -y || warn "dnf upgrade failed; continuing"
     $SUDO dnf install -y gcc-c++ cmake make || warn "build tools install failed"
   elif command -v pacman >/dev/null 2>&1; then
-    $SUDO pacman -Syu --noconfirm
+    $SUDO pacman -Syu --noconfirm || warn "pacman -Syu failed; continuing"
     $SUDO pacman -S --noconfirm --needed base-devel cmake || warn "build tools install failed"
   elif command -v brew >/dev/null 2>&1; then
-    brew update && brew upgrade
+    brew update || warn "brew update failed; continuing"
+    brew upgrade || warn "brew upgrade failed; continuing"
     brew install cmake || warn "cmake install failed"
   else
     warn "No known system package manager (apt/dnf/pacman/brew); skipping"
@@ -136,7 +139,10 @@ EOF
 
 # ----------------------------------------------------------------- venv ----
 ensure_venv() {
-  if [ -x "$VPY" ] && "$VPY" -c 'import sys' >/dev/null 2>&1; then
+  # Probe must cover the real requirements (Python >= 3.10 and a working
+  # pip): a venv created by an older Python would otherwise be reused and
+  # fail later with a confusing requires-python / missing-pip error.
+  if [ -x "$VPY" ] && "$VPY" -c 'import sys, pip; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
     log "Using existing venv: $REPO_ROOT/.venv"
     "$VPIP" install --upgrade pip \
       || warn "pip upgrade failed (offline?); continuing with existing pip"
@@ -214,7 +220,7 @@ install_native() {
 
   log "Installing prebuilt wheels for llama-cpp-python + stable-diffusion-cpp-python"
   "$VPIP" install --upgrade llama-cpp-python stable-diffusion-cpp-python \
-    || warn "Native wheel install failed (image gen / LLM may be unavailable; see pip output above)"
+    || { warn "Native wheel install failed (image gen / LLM may be unavailable; see pip output above)"; NATIVE_FAILED=1; }
 }
 
 # ------------------------------------------------------------- completions -
@@ -399,6 +405,10 @@ if [ "$DO_TEST" -eq 1 ]; then
 fi
 
 report
+
+if [ "$NATIVE_FAILED" -eq 1 ]; then
+  die "Native inference libraries failed to install (see report above); clichat will be missing LLM/image functionality until they install successfully"
+fi
 
 echo
 log "Done. Run clichat via:  clichat   (or: $REPO_ROOT/.venv/bin/clichat)"

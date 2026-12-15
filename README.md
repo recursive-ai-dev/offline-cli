@@ -101,8 +101,10 @@ with `CONFIG_NET=n`) and **no loadable kernel modules**:
   (`pip download . -d wheelhouse` plus its dependencies, or
   `./install.sh --wheels`), then install on the target with
   `pip install --no-index --find-links wheelhouse clichat`. Source
-  distributions exclude `__pycache__`, `*.pyc`, and egg-info build trees
-  (see `MANIFEST.in`); wheels contain only the `clichat` package.
+  distributions exclude `__pycache__`, `*.pyc`, and local build trees
+  (see `MANIFEST.in`; setuptools' generated `src/clichat.egg-info/SOURCES.txt`
+  stub is the sole exception); wheels contain only the `clichat` package.
+  The package version is single-sourced from `clichat.__version__`.
 
 Note: the Textual TUI needs a working asyncio loop; on a `CONFIG_NET=n`
 kernel where asyncio cannot start, use the classic socket-free REPL

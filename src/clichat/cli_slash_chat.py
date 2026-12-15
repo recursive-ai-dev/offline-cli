@@ -757,20 +757,20 @@ def _parse_context_size(args: str, current_ctx: int) -> int:
     if len(tokens) == 1:
         token = tokens[0]
         if token.startswith(("+", "-")):
-            if len(token) == 1 or not token[1:].isdigit():
+            if len(token) == 1 or not (token[1:].isascii() and token[1:].isdigit()):
                 raise ValueError("Usage: /context <size> | +<delta> | -<delta>")
             delta = int(token[1:])
             if delta <= 0:
                 raise ValueError("Context adjustment must be greater than 0")
             new_ctx = current_ctx + delta if token[0] == "+" else current_ctx - delta
-        elif token.isdigit():
+        elif token.isascii() and token.isdigit():
             new_ctx = int(token)
         else:
             raise ValueError("Usage: /context <size> | +<delta> | -<delta>")
     elif len(tokens) == 2:
         action = tokens[0].lower()
         amount_str = tokens[1]
-        if not amount_str.isdigit():
+        if not (amount_str.isascii() and amount_str.isdigit()):
             raise ValueError("Context adjustment must be a positive integer")
         delta = int(amount_str)
         if delta <= 0:
@@ -995,6 +995,14 @@ def _handle_tools(session: ChatSession, args: str) -> None:
         except ValueError:
             _cli.console.print("[red]Usage: /tools [on|off][/red]")
             return
+
+    if session.tools_enabled and not Path(session.tools_root).is_dir():
+        session.tools_enabled = False
+        _cli.console.print(
+            f"[red]Tools workspace is not a directory:[/red] {escape(str(session.tools_root))} "
+            f"[dim](tools left disabled)[/dim]"
+        )
+        return
 
     state = "enabled" if session.tools_enabled else "disabled"
     _cli.console.print(

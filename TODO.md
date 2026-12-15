@@ -142,3 +142,16 @@ was already handled. Status per item below; new coverage lives in
   or egg-info payloads (see §3).
 - Live entry points: `clichat --version`, `--help`, `list`, `config --path`
   all exercised.
+
+## Final polish pass (2026-12-15) — addendum
+
+- RAG chunker de-duplicates identical ranges (blank-trim + overlap rewind
+  could re-emit the same chunk). `get_git_branch` resolves worktree/submodule
+  `.git` pointer files in pure Python and sanitizes the fallback subprocess
+  env. All production `assert`s replaced with explicit guards (`python -O`
+  safe). In-memory `md5` fingerprints → `sha256`. Version single-sourced
+  from `clichat.__version__`. Details in CHANGELOG.md.
+- Verification: **297 passed** (225 + 12 new in `tests/test_final_polish.py` +
+  concurrent pass-2 tests, also green under `python -O`), ruff clean, `pip check` clean,
+  `pip-audit` — no known vulnerabilities; wheel/sdist rebuild clean;
+  editable reinstall + `clichat --version/--help/list` smoke-tested.

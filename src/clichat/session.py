@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -92,14 +93,72 @@ def _has_recoverable_state(session: ChatSession) -> bool:
         return True
     return any(m.get("role") != "system" for m in getattr(session, "messages", []))
 
+def _crash_checkpoint_fingerprint(session: ChatSession) -> tuple:
+    """Cheap change-detection fingerprint for the crash-recovery checkpoint.
+
+    Hashing message contents is O(total chars) but avoids the far more
+    expensive full ``to_dict()`` deep-copy + JSON serialize + atomic
+    fsync rewrite on every REPL loop iteration (including empty Enters
+    and read-only commands like /help that change nothing).
+    """
+    def _msg_fp(message: Dict[str, Any]) -> tuple:
+        content = message.get("content")
+        if isinstance(content, str):
+            digest = hashlib.blake2b(
+                content.encode("utf-8", "surrogatepass"), digest_size=8
+            ).hexdigest()
+            content_fp = (len(content), digest)
+        elif content is None:
+            content_fp = (0, "")
+        else:
+            content_fp = (-1, repr(content)[:200])
+        tool_calls = message.get("tool_calls") or []
+        return (
+            message.get("role"),
+            content_fp,
+            len(tool_calls) if isinstance(tool_calls, (list, tuple)) else -1,
+            message.get("name"),
+            message.get("tool_call_id"),
+        )
+
+    branches = getattr(session, "branches", {}) or {}
+    branch_fp = []
+    for branch_name in sorted(branches):
+        branch = branches[branch_name] or {}
+        branch_messages = branch.get("messages", []) if isinstance(branch, dict) else []
+        branch_fp.append((
+            branch_name,
+            len(branch_messages),
+            branch.get("updated_at") if isinstance(branch, dict) else None,
+        ))
+    tags = getattr(session, "tags", ()) or ()
+    return (
+        getattr(session, "current_branch", None),
+        getattr(session, "updated_at", None),
+        tuple(tags) if isinstance(tags, (list, tuple)) else (str(tags),),
+        bool(getattr(session, "pinned", False)),
+        getattr(session, "ctx_size", None),
+        tuple(_msg_fp(m) for m in getattr(session, "messages", []) or []),
+        tuple(branch_fp),
+    )
+
+
 def _update_crash_recovery_checkpoint(session: ChatSession) -> None:
     """Persist or prune interactive crash-recovery snapshot atomically."""
     rec_path = _recovery_session_path()
     try:
         if _has_recoverable_state(session):
+            fingerprint = _crash_checkpoint_fingerprint(session)
+            if (
+                getattr(session, "_crash_checkpoint_fingerprint", None) == fingerprint
+                and rec_path.is_file()
+            ):
+                return
             session.save_session(rec_path, backup=False)
+            session._crash_checkpoint_fingerprint = fingerprint  # type: ignore[attr-defined]
         else:
             rec_path.unlink(missing_ok=True)
+            session._crash_checkpoint_fingerprint = None  # type: ignore[attr-defined]
     except Exception:
         pass
 

@@ -1,9 +1,11 @@
 venv/
 .venv/
+.venv.bak.*/
 __pycache__/
 dist/
 build/
 *.egg-info/
+*.bak
 .pytest_cache/
 .ruff_cache/
 .update-backups/

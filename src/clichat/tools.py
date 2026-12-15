@@ -792,7 +792,10 @@ def safe_calc(expression: str) -> str:
         if isinstance(node, ast.UnaryOp) and type(node.op) in _MATH_UNARY_OPS:
             return _MATH_UNARY_OPS[type(node.op)](_eval_node(node.operand, depth + 1))
         if isinstance(node, ast.BinOp):
-            left = _eval_node(node.left, depth + 1)
+            # Left spine of a flat chain (a+b+c+...) descends one BinOp per
+            # term; that is iteration, not nesting, so don't charge depth
+            # for it (right-nested powers/parens still count).
+            left = _eval_node(node.left, depth if isinstance(node.left, ast.BinOp) else depth + 1)
             right = _eval_node(node.right, depth + 1)
             try:
                 if isinstance(node.op, ast.Pow):
@@ -993,14 +996,22 @@ def _tool_search_files(args: Dict[str, Any], *, root: Path) -> str:
     target_fd, _, target_rel = _open_sandbox_fd(root, rel, expect_dir=None)
 
     def _scan_open_file(file_fd: int, rel_str: str) -> None:
+        owned = True
         try:
             st = os.fstat(file_fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SEARCH_FILE_BYTES:
                 os.close(file_fd)
+                owned = False
                 return
             with os.fdopen(file_fd, "rb") as fh:
+                owned = False  # fdopen owns (and closes) the fd from here on
                 raw = fh.read(_MAX_SEARCH_FILE_BYTES + 1)
         except OSError:
+            if owned:
+                try:
+                    os.close(file_fd)
+                except OSError:
+                    pass
             return
         if len(raw) <= _MAX_SEARCH_FILE_BYTES:
             _scan_raw(raw, rel_str)
@@ -1083,7 +1094,7 @@ def _parse_line_bound(raw: Any, default: int, field_name: str) -> int:
         raise ValueError(f"{field_name} must be an integer")
     if isinstance(raw, int):
         return raw
-    if isinstance(raw, str) and raw.strip().lstrip("+-").isdigit():
+    if isinstance(raw, str) and raw.strip().lstrip("+-").isascii() and raw.strip().lstrip("+-").isdigit():
         return int(raw.strip())
     raise ValueError(f"{field_name} must be an integer")
 

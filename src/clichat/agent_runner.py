@@ -181,7 +181,7 @@ def run_agent_turn(
     try:
         session._prepare_context_for_chat()
         convo = [dict(m) for m in session._build_messages()]
-    except Exception:
+    except BaseException:
         session.messages = saved_messages
         session._sync_active_branch()
         raise
@@ -401,7 +401,7 @@ def run_agent_turn(
                     on_tool_end(name, approved, output)
 
                 call_sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
-                outcome_hash = hashlib.md5(
+                outcome_hash = hashlib.sha256(
                     output.encode("utf-8", errors="replace")
                 ).hexdigest()[:16]
                 round_call_sigs.append(call_sig)
@@ -487,7 +487,9 @@ def run_agent_turn(
             session.messages = saved_messages
             session._sync_active_branch()
             raise
-    except Exception:
+    except BaseException:
+        # Roll back on KeyboardInterrupt too (approval Ctrl-C), not only
+        # ordinary errors; ContextOverflowError above handled first.
         session.messages = saved_messages
         session._sync_active_branch()
         raise

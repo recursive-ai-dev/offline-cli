@@ -29,6 +29,12 @@ class ModelManager:
         try:
             return str(path.relative_to(self.model_dir))
         except ValueError:
+            pass
+        # Symlinked model_dir (or a path spelled through another alias)
+        # must still produce short relative names for matching/display.
+        try:
+            return str(path.resolve().relative_to(self.model_dir.resolve()))
+        except (ValueError, OSError):
             return str(path)
 
     def list_models(self) -> List[Path]:
@@ -36,7 +42,13 @@ class ModelManager:
         if not self.model_dir.exists():
             return []
 
-        models = [p for p in self.model_dir.rglob("*.gguf") if _is_runnable_gguf(p)]
+        # Case-insensitive suffix: rglob("*.gguf") misses MODEL.GGUF on
+        # case-sensitive filesystems.
+        models = [
+            p
+            for p in self.model_dir.rglob("*")
+            if p.suffix.lower() == ".gguf" and _is_runnable_gguf(p)
+        ]
         models.sort(key=lambda p: self.display_name(p).lower())
         return models
 
@@ -60,7 +72,7 @@ class ModelManager:
             raise ValueError("Model selector cannot be empty")
 
         available = models if models is not None else self.list_models()
-        if cleaned.isdigit():
+        if cleaned.isascii() and cleaned.isdigit():
             idx = int(cleaned) - 1
             if idx < 0 or idx >= len(available):
                 raise ValueError(f"Invalid model number: {cleaned}")

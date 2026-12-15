@@ -251,7 +251,12 @@ def parse_tool_arguments(raw: Any) -> Tuple[Dict[str, Any], Optional[str]]:
     """
     if isinstance(raw, dict):
         return raw, None
-    text = raw if isinstance(raw, str) else "{}"
+    if not isinstance(raw, str):
+        return {}, (
+            f"arguments must be a JSON object string or object, "
+            f"got {type(raw).__name__}"
+        )
+    text = raw
     try:
         parsed = json.loads(text or "{}")
     except Exception as exc:
@@ -680,14 +685,17 @@ def _normalize_call(
         return None
     if allowed_names is not None and cleaned_name not in allowed_names:
         return None
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except Exception:
-            args = {}
-    if not isinstance(args, dict):
-        args = {}
-    return {"id": f"call_{idx}", "name": cleaned_name, "arguments": args}
+    parsed_args, args_error = parse_tool_arguments(args)
+    call: Dict[str, Any] = {
+        "id": f"call_{idx}",
+        "name": cleaned_name,
+        "arguments": parsed_args,
+    }
+    if args_error is not None:
+        # Surface malformed arguments like native calls do, so loops feed
+        # the error back instead of executing with empty {} defaults.
+        call["args_error"] = args_error
+    return call
 
 
 _FENCE_OPEN_RE = re.compile(r"```(?:tool_call|json)\s*")

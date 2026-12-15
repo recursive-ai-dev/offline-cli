@@ -102,11 +102,13 @@ def sanitized_subprocess_env(
     """
     source: Mapping[str, str] = os.environ if environ is None else environ
     drop = {str(n).upper() for n in drop_names}
-    prefixes = tuple(str(p) for p in drop_prefixes)
+    # Prefix matching is case-insensitive too (env names are case-insensitive
+    # on some platforms; "ld_Library_path" must not slip past an "LD_" drop).
+    prefixes = tuple(str(p).upper() for p in drop_prefixes)
     cleaned: Dict[str, str] = {}
     for key, value in source.items():
         upper = key.upper()
-        if upper in drop or any(key.startswith(p) for p in prefixes):
+        if upper in drop or any(upper.startswith(p) for p in prefixes):
             continue
         cleaned[key] = value
     apply_offline_env_defaults(cleaned)

@@ -1,6 +1,7 @@
 """Durable atomic file writing and backup helpers."""
 
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import Callable, Optional
@@ -44,7 +45,18 @@ def atomic_write_text(
     When ``backup=True`` and ``path`` already contains valid data, updates a
     paired backup file atomically before replacing ``path``.
     """
+    # Follow a symlinked target (e.g. a dotfiles-managed config) instead of
+    # replacing the link itself with a regular file and stranding the target.
+    if path.is_symlink():
+        path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Preserve an existing file's mode across the replace (temp files are
+    # created 0600, which would silently strip +x / group-read on rewrite).
+    preserve_mode: Optional[int] = None
+    try:
+        preserve_mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        preserve_mode = None
 
     if backup and path.is_file():
         try:
@@ -73,6 +85,11 @@ def atomic_write_text(
             tmp.write(content)
             tmp.flush()
             os.fsync(tmp.fileno())
+            if preserve_mode is not None:
+                try:
+                    os.fchmod(tmp.fileno(), preserve_mode)
+                except OSError:
+                    pass
         os.replace(tmp_path, path)
         _fsync_dir(path.parent)
     except BaseException:

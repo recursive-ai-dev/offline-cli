@@ -1,6 +1,7 @@
 """Prompt profiles, character cards (YAML/Markdown/JSON), and inline file attachments."""
 
 import json
+import math
 import os
 import re
 import stat
@@ -15,7 +16,10 @@ except ModuleNotFoundError:  # pragma: no cover
 from ._paths import prompts_dir as _default_prompts_dir
 
 PROMPT_DIR = _default_prompts_dir()
-PROMPT_EXTENSIONS = {".md", ".markdown", ".txt", ".yaml", ".yml", ".json"}
+# Ordered tuple (not a set): resolution iterates this for direct candidates,
+# and set order varies per process (PYTHONHASHSEED), which made @name
+# resolution nondeterministic when several extensions existed.
+PROMPT_EXTENSIONS = (".md", ".markdown", ".txt", ".yaml", ".yml", ".json")
 MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 
 _LINE_RANGE_RE = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
@@ -49,7 +53,9 @@ def get_prompt_dir(prompt_dir: Optional[Path] = None) -> Path:
     env_dir = os.environ.get("CLICHAT_PROMPT_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    return PROMPT_DIR
+    # Call-time resolution (CLICHAT_HOME/XDG may be set after import);
+    # PROMPT_DIR remains an import-time snapshot for compatibility.
+    return _default_prompts_dir()
 
 
 def list_prompt_profiles(prompt_dir: Optional[Path] = None) -> List[Path]:
@@ -91,15 +97,22 @@ def resolve_prompt_profile(name: str, prompt_dir: Optional[Path] = None) -> Path
     if Path(cleaned).is_absolute() or ".." in Path(cleaned).parts:
         raise PermissionError(f"Prompt profile path escapes prompt directory: {cleaned}")
 
-    # Direct relative path inside prompt_dir
+    # Direct relative path inside prompt_dir: collect every existing
+    # candidate so foo.md + foo.json is reported ambiguous instead of
+    # silently picking whichever the filesystem/set order yields first.
     direct_candidates = [root / cleaned]
     for ext in PROMPT_EXTENSIONS:
         direct_candidates.append(root / f"{cleaned}{ext}")
-    for cand in direct_candidates:
-        if cand.is_file():
-            if not cand.resolve().is_relative_to(resolved_root):
-                raise PermissionError(f"Prompt profile path escapes prompt directory: {cleaned}")
-            return cand
+    existing_direct = [cand for cand in direct_candidates if cand.is_file()]
+    if len(existing_direct) > 1:
+        raise ValueError(
+            f"Ambiguous prompt profile '{cleaned}'; include extension or subdirectory"
+        )
+    if existing_direct:
+        cand = existing_direct[0]
+        if not cand.resolve().is_relative_to(resolved_root):
+            raise PermissionError(f"Prompt profile path escapes prompt directory: {cleaned}")
+        return cand
 
     profiles = list_prompt_profiles(root)
     if not profiles:
@@ -153,10 +166,24 @@ def _extract_sampling_dict(raw: Dict[str, Any]) -> Dict[str, Any]:
             if not norm_k or v is None or isinstance(v, bool):
                 continue
             if norm_k in ("temperature", "top_p", "min_p", "repeat_penalty"):
-                if isinstance(v, (int, float)):
-                    sampling[norm_k] = float(v)
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    # Drop out-of-range card values (nan/inf, top_p=99, ...)
+                    # instead of feeding them into session setters post-load.
+                    ranges = {
+                        "temperature": (0.0, 2.0),
+                        "top_p": (0.0, 1.0),
+                        "min_p": (0.0, 1.0),
+                        "repeat_penalty": (0.0, None),
+                    }
+                    low, high = ranges[norm_k]
+                    if low <= float(v) and (high is None or float(v) <= high):
+                        sampling[norm_k] = float(v)
             elif norm_k in ("top_k", "seed"):
-                if isinstance(v, int):
+                if isinstance(v, int) and not isinstance(v, bool):
+                    if norm_k == "top_k" and v < 0:
+                        continue
+                    if norm_k == "seed" and not (-1 <= v <= 2_147_483_647):
+                        continue
                     sampling[norm_k] = int(v)
             elif norm_k == "max_tokens":
                 if isinstance(v, int):
@@ -181,7 +208,7 @@ def _parse_yaml_mapping(raw_yaml: str) -> Dict[str, Any]:
             continue
         k, v = stripped.split(":", 1)
         val_str = v.strip().strip('"').strip("'")
-        if val_str.isdigit():
+        if val_str.isascii() and val_str.isdigit():
             result[k.strip()] = int(val_str)
         else:
             try:
@@ -257,7 +284,9 @@ def parse_prompt_card(file_path: Path) -> Dict[str, Any]:
     if not expanded.is_file():
         raise IsADirectoryError(f"Not a file: {expanded}")
 
-    raw_text = expanded.read_text(encoding="utf-8")
+    # Bounded read (4 MiB, regular-file + binary guards) like attachments;
+    # card files are user data but must not be unbounded reads.
+    raw_text = read_bounded_text_file(expanded, label=str(expanded))
     if not raw_text.strip():
         raise ValueError("File is empty")
 

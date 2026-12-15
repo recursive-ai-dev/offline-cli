@@ -372,6 +372,10 @@ def read_gguf_header_metadata(model_path: Path) -> Optional[Dict[str, Any]]:
     if not model_path.is_file():
         return None
     try:
+        file_size = model_path.stat().st_size
+    except OSError:
+        return None
+    try:
         with model_path.open("rb") as fh:
             magic = fh.read(4)
             if magic != b"GGUF":
@@ -399,6 +403,8 @@ def read_gguf_header_metadata(model_path: Path) -> Optional[Dict[str, Any]]:
 
             def _skip_str() -> None:
                 n = _read_u(count_fmt, count_sz)
+                if n > 16 * 1024 * 1024:
+                    raise ValueError("GGUF string exceeds safe bound")
                 fh.seek(n, 1)
 
             def _read_value(vtype: int, key: str) -> Any:
@@ -438,7 +444,10 @@ def read_gguf_header_metadata(model_path: Path) -> Optional[Dict[str, Any]]:
 
             tensor_count = _read_u(count_fmt, count_sz)
             kv_count = _read_u(count_fmt, count_sz)
-            if kv_count > 100_000 or tensor_count > 1_000_000:
+            # Generous vs. every real GGUF (hundreds of KV entries, ~1k
+            # tensors), tight enough that a crafted header cannot make the
+            # parser loop over attacker-chosen counts reading past EOF.
+            if kv_count > 10_000 or tensor_count > 100_000:
                 return None
 
             metadata: Dict[str, Any] = {}
@@ -492,7 +501,8 @@ def read_gguf_header_metadata(model_path: Path) -> Optional[Dict[str, Any]]:
                 t_name = _read_str()
                 n_dims = _read_u("<I", 4)
                 if n_dims > 8:
-                    break
+                    # Corrupt header: refuse to classify from partial data.
+                    return None
                 dims = [_read_u(count_fmt, count_sz) for _ in range(n_dims)]
                 ggml_type = _read_u("<I", 4)
                 _read_u("<Q", 8)  # tensor offset
@@ -622,7 +632,12 @@ def read_gguf_header_metadata(model_path: Path) -> Optional[Dict[str, Any]]:
                 metadata["__gguf_tensor_count__"] = tensor_count
             if total_params > 0:
                 metadata["__gguf_n_params__"] = total_params
-            if total_tensor_bytes > 0:
+            # A claimed tensor-byte total larger than the file itself is
+            # untrusted (corrupt/crafted dims): drop it so RAM estimators
+            # fall back to the real file size instead of absurd numbers.
+            # Classification/param counts from tensor names/dims still stand
+            # (header-only inspection of partial files relies on them).
+            if total_tensor_bytes > 0 and total_tensor_bytes <= file_size:
                 metadata["__gguf_tensor_bytes__"] = total_tensor_bytes
             dtype_pool = quant_dtype_bytes if quant_dtype_bytes else dtype_bytes
             if dtype_pool:
@@ -650,7 +665,7 @@ def _meta_int(metadata: Dict[str, Any], *keys: str) -> Optional[int]:
         raw = metadata[key]
         if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
             return raw
-        if isinstance(raw, str) and raw.strip().isdigit():
+        if isinstance(raw, str) and raw.strip().isascii() and raw.strip().isdigit():
             parsed = int(raw.strip())
             if parsed > 0:
                 return parsed
@@ -665,7 +680,7 @@ def _meta_int_or_list(metadata: Dict[str, Any], *keys: str) -> Any:
         raw = metadata[key]
         if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
             return raw
-        if isinstance(raw, str) and raw.strip().isdigit():
+        if isinstance(raw, str) and raw.strip().isascii() and raw.strip().isdigit():
             parsed = int(raw.strip())
             if parsed > 0:
                 return parsed
@@ -692,7 +707,7 @@ def _infer_quantization(metadata: Dict[str, Any], model_path: Path) -> str:
     ftype_int: Optional[int] = None
     if isinstance(raw_ftype, int) and not isinstance(raw_ftype, bool):
         ftype_int = raw_ftype
-    elif isinstance(raw_ftype, str) and raw_ftype.strip().isdigit():
+    elif isinstance(raw_ftype, str) and raw_ftype.strip().isascii() and raw_ftype.strip().isdigit():
         ftype_int = int(raw_ftype.strip())
 
     ftype_map = _ftype_map()

@@ -40,7 +40,7 @@ def _handle_edit(session: ChatSession, args: str) -> None:
             filtered_tokens = parts[cursor:]
             break
 
-    if not filtered_tokens or not filtered_tokens[0].isdigit():
+    if not filtered_tokens or not (filtered_tokens[0].isascii() and filtered_tokens[0].isdigit()):
         _cli.console.print("[red]Usage: /edit [--replay|--truncate] <index> [new_text][/red]")
         return
 
@@ -219,7 +219,7 @@ def _handle_history(session: ChatSession, args: str) -> None:
     start_index = 1
     stripped = args.strip()
     if stripped:
-        if not stripped.isdigit() or int(stripped) <= 0:
+        if not (stripped.isascii() and stripped.isdigit()) or int(stripped) <= 0:
             _cli.console.print("[red]Usage: /history [positive_count][/red]")
             return
         count = int(stripped)
@@ -254,7 +254,7 @@ def _handle_undo(session: ChatSession, args: str) -> None:
     stripped = args.strip()
     if not stripped:
         count = 1
-    elif stripped.isdigit() and int(stripped) > 0:
+    elif stripped.isascii() and stripped.isdigit() and int(stripped) > 0:
         count = int(stripped)
     else:
         _cli.console.print("[red]Usage: /undo [positive_turns][/red]")

@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import runtime_settings as _runtime_settings
 from ._atomic import atomic_write_text, get_backup_path
+from .models import _is_runnable_gguf
 from .runtime_settings import (
     CTX_POLICIES,
     _is_finite_number,
@@ -59,11 +60,30 @@ def _normalize_persisted_message(item: Any) -> Dict[str, Any]:
         raise ValueError("Invalid message entry in session file")
     if "content" not in item and "tool_calls" not in item:
         raise ValueError("Invalid message entry in session file")
-    role = str(item["role"])
+    role = item["role"]
+    if not isinstance(role, str) or role not in ("system", "user", "assistant", "tool"):
+        raise ValueError(f"Invalid message role in session file: {role!r}")
     content = item.get("content")
+    if content is None:
+        content_text = ""
+    elif isinstance(content, str):
+        content_text = content
+    elif isinstance(content, list):
+        # Structured content parts: keep only textual parts, in order.
+        parts: List[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            else:
+                raise ValueError("Invalid structured content part in session file")
+        content_text = "".join(parts)
+    else:
+        raise ValueError("Invalid message content type in session file")
     msg: Dict[str, Any] = {
         "role": role,
-        "content": "" if content is None else str(content),
+        "content": content_text,
     }
 
     raw_calls = item.get("tool_calls")
@@ -111,6 +131,41 @@ def _is_valid_session_json(raw_text: str) -> bool:
     except Exception:
         return False
     return isinstance(data, dict) and isinstance(data.get("messages"), list)
+
+
+def _session_payload_usable(data: Any) -> bool:
+    """Lightweight semantic validation of a parsed session payload.
+
+    Beyond JSON shape: supported ``version``, strict message roles/content,
+    and well-formed branch names/messages. Used so a JSON-valid but
+    semantically corrupt primary falls back to the ``.bak`` copy instead of
+    sailing through to ``load_session`` and failing there.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        return False
+    version = data.get("version")
+    if version is not None and (not _is_strict_int(version) or version not in (1, 2)):
+        return False
+    try:
+        for item in data["messages"]:
+            _normalize_persisted_message(item)
+        raw_branches = data.get("branches")
+        if raw_branches is not None:
+            if not isinstance(raw_branches, dict):
+                return False
+            for branch_name, branch_val in raw_branches.items():
+                if (
+                    not isinstance(branch_name, str)
+                    or not _BRANCH_NAME_RE.match(branch_name)
+                    or not isinstance(branch_val, dict)
+                    or not isinstance(branch_val.get("messages"), list)
+                ):
+                    return False
+                for item in branch_val["messages"]:
+                    _normalize_persisted_message(item)
+    except ValueError:
+        return False
+    return True
 
 
 def _reconcile_messages_and_system(
@@ -557,13 +612,22 @@ class SessionStoreMixin:
         )
 
     def _read_session_payload(self, path: Path) -> Tuple[dict, bool]:
-        """Load and validate JSON session dict from path, recovering from .bak if corrupted."""
+        """Load and validate JSON session dict from path, recovering from .bak if corrupted.
+
+        Both shape *and* lightweight semantic validation (version, roles,
+        branch names) must pass; a semantically corrupt primary falls back
+        to a usable backup exactly like a JSON-corrupt one.
+        """
         primary_err: Optional[Exception] = None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("messages"), list):
+            if _session_payload_usable(data):
                 return data, False
-            primary_err = ValueError("Invalid session file format")
+            primary_err = ValueError(
+                "Invalid session file format"
+                if not (isinstance(data, dict) and isinstance(data.get("messages"), list))
+                else "Session file failed semantic validation (version/roles/branches)"
+            )
         except Exception as exc:
             primary_err = exc
 
@@ -571,12 +635,13 @@ class SessionStoreMixin:
         if bak_path.is_file():
             try:
                 bak_data = json.loads(bak_path.read_text(encoding="utf-8"))
-                if isinstance(bak_data, dict) and isinstance(bak_data.get("messages"), list):
+                if _session_payload_usable(bak_data):
                     return bak_data, True
             except Exception:
                 pass
 
-        assert primary_err is not None
+        if primary_err is None:  # pragma: no cover - defensive; parse above always sets it
+            primary_err = ValueError("Invalid session file format")
         raise primary_err
 
     def load_session(self, path: Path) -> dict:
@@ -587,6 +652,14 @@ class SessionStoreMixin:
         the model or mutating session state so invalid files leave the active session intact.
         """
         data, recovered_from_backup = self._read_session_payload(path)
+
+        # Defense in depth (payload pre-validation also checks this):
+        # refuse unknown future formats instead of silently dropping fields.
+        file_version = data.get("version")
+        if file_version is not None and (
+            not _is_strict_int(file_version) or file_version not in (1, 2)
+        ):
+            raise ValueError(f"Unsupported session file version: {file_version!r}")
 
         def _validated_attachments(raw: Any) -> List[Dict[str, Any]]:
             """Validate serialized pending attachments, dropping malformed entries."""
@@ -643,6 +716,8 @@ class SessionStoreMixin:
             for b_name, b_val in raw_branches.items():
                 if not isinstance(b_name, str) or not isinstance(b_val, dict):
                     raise ValueError(f"Invalid branch entry '{b_name}' in session file")
+                if not _BRANCH_NAME_RE.match(b_name):
+                    raise ValueError(f"Invalid branch name '{b_name}' in session file")
                 b_msgs_raw = b_val.get("messages")
                 if not isinstance(b_msgs_raw, list):
                     raise ValueError(f"Invalid messages list in branch '{b_name}'")
@@ -671,6 +746,26 @@ class SessionStoreMixin:
                         b_val.get("pending_attachments")
                     ),
                 )
+            # Sanitize parent links from the file: unknown/cyclic parents are
+            # dropped (reparented to root) instead of creating zombie
+            # branches that switch/delete can never reach.
+            for branch_name, branch_rec in loaded_branches.items():
+                parent = branch_rec.get("parent")
+                if parent is not None and (
+                    not isinstance(parent, str)
+                    or parent not in loaded_branches
+                    or parent == branch_name
+                ):
+                    branch_rec["parent"] = None
+            for branch_name in loaded_branches:
+                seen: set = set()
+                cursor: Optional[str] = branch_name
+                while cursor is not None and cursor in loaded_branches:
+                    if cursor in seen:
+                        loaded_branches[branch_name]["parent"] = None
+                        break
+                    seen.add(cursor)
+                    cursor = loaded_branches[cursor].get("parent")
 
         # Validate target model / context / runtime config before touching self.
         saved_model = data.get("model_path")
@@ -679,10 +774,12 @@ class SessionStoreMixin:
 
         target_model = self.model_path
         if isinstance(saved_model, str) and saved_model:
-            if Path(saved_model).is_file():
+            saved_path = Path(saved_model)
+            if saved_path.is_file() and _is_runnable_gguf(saved_path):
                 target_model = saved_model
-            else:
+            elif not saved_path.is_file():
                 model_missing = saved_model
+            # Existing but non-GGUF/companion files are ignored, not adopted.
 
         target_ctx = (
             saved_ctx
@@ -773,7 +870,13 @@ class SessionStoreMixin:
             else True
         )
         target_tools_root = self.tools_root
-        if isinstance(data.get("tools_root"), str) and data["tools_root"].strip():
+        if (
+            target_tools_enabled
+            and isinstance(data.get("tools_root"), str)
+            and data["tools_root"].strip()
+        ):
+            # Only adopt a file's workspace root when this load actually
+            # leaves tools enabled in-process (mirrors the enable gate).
             target_tools_root = Path(data["tools_root"]).expanduser()
 
         old_threads = self.threads

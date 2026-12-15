@@ -6,4 +6,6 @@ prune src/clichat.egg-info
 prune build
 prune dist
 prune .venv
+prune .venv.bak
 prune venv
+prune .update-backups

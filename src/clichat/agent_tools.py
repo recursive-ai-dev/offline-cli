@@ -468,7 +468,8 @@ def _tool_edit_file(
         create_dirs=False,
         check_canonical_rel=_reject_protected_git_path,
     )
-    assert current is not None
+    if current is None:
+        raise RuntimeError(f"edit_file failed to read current content of {rel}")
     diff = _make_unified_diff(rel, current, updated)
     _push_undo(undo_stack, FileChangeRecord(
         path=target, rel_path=canon_rel, existed=True,
@@ -947,24 +948,32 @@ def revert_last_file_change(undo_stack: List[FileChangeRecord]) -> Optional[str]
     """Revert the most recent file write/edit without symlink TOCTOU."""
     if not undo_stack:
         return None
-    rec = undo_stack.pop()
+    # Peek instead of popping: if the revert fails (e.g. the target was
+    # replaced by a symlink), the record must survive so the user can fix
+    # the obstruction and retry. Pop only after a successful outcome.
+    rec = undo_stack[-1]
     if rec.existed and rec.previous_content is not None:
         if rec.root is not None:
             sandbox_mutate_text_file(
                 rec.root, rec.rel_path,
                 lambda _existed, _old: rec.previous_content,
                 create_dirs=True,
+                check_canonical_rel=_reject_protected_git_path,
             )
         else:
             atomic_write_text(rec.path, rec.previous_content, backup=False)
+        undo_stack.pop()
         return f"Reverted {rec.rel_path} to previous contents."
     if not rec.existed:
         if rec.root is not None:
             if sandbox_unlink_file(rec.root, rec.rel_path):
+                undo_stack.pop()
                 return f"Removed newly created file {rec.rel_path}."
         elif rec.path.exists():
             rec.path.unlink()
+            undo_stack.pop()
             return f"Removed newly created file {rec.rel_path}."
+    undo_stack.pop()
     return f"Nothing to revert for {rec.rel_path}."
 
 
@@ -992,34 +1001,75 @@ def parse_agent_tool_calls_from_text(
     return parse_all_tool_calls(target, allowed_names=AGENT_TOOL_NAMES)
 
 
+def _read_git_head(head_path: Path) -> Optional[str]:
+    """Branch name (or ``"HEAD"`` for detached) from a git HEAD file, else None."""
+    try:
+        head_line = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if head_line.startswith("ref: refs/heads/"):
+        return head_line.removeprefix("ref: refs/heads/").strip() or None
+    return "HEAD" if head_line else None
+
+
+# Env vars that redirect git at a foreign repository; a polluted parent env
+# must not change which repo the fallback probe inspects.
+_GIT_REDIR_ENV_NAMES = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+})
+
+
 def get_git_branch(root: Path) -> Optional[str]:
     """Return current git branch name in `root`, or None if not a git repo.
 
-    Reads ``.git/HEAD`` directly in pure Python (avoiding a subprocess fork on
-    frequent TUI refreshes), falling back to ``git`` for worktrees/submodules.
+    Reads ``HEAD`` directly in pure Python (avoiding a subprocess fork on
+    frequent TUI refreshes): for a normal repo that is ``.git/HEAD``; for a
+    linked worktree/submodule ``.git`` is a file pointing at the real gitdir
+    (``gitdir: <path>``) whose ``HEAD`` is the worktree's own. Only when that
+    fails does it fall back to ``git branch --show-current`` under a sanitized
+    environment (loader/proxy/config vars and gitdir-redirection vars from
+    the parent env are stripped, so a polluted ``GIT_DIR`` cannot break or
+    misdirect the probe).
     """
     git_entry = root / ".git"
     if not git_entry.exists():
         return None
-    head_file = git_entry / "HEAD"
-    if head_file.is_file():
+    head_file: Optional[Path] = None
+    if git_entry.is_dir():
+        head_file = git_entry / "HEAD"
+    elif git_entry.is_file():
+        # Worktree/submodule pointer file: first line is "gitdir: <path>".
         try:
-            head_line = head_file.read_text(encoding="utf-8", errors="replace").strip()
-            if head_line.startswith("ref: refs/heads/"):
-                branch = head_line.removeprefix("ref: refs/heads/").strip()
-                if branch:
-                    return branch
-            elif head_line:
-                return "HEAD"
-        except OSError:
-            pass
+            pointer = (git_entry.read_text(encoding="utf-8", errors="replace")
+                       .strip().splitlines()[0])
+        except (OSError, IndexError):
+            pointer = ""
+        if pointer.startswith("gitdir:"):
+            gitdir = Path(pointer.removeprefix("gitdir:").strip())
+            if not gitdir.is_absolute():
+                gitdir = root / gitdir
+            head_file = gitdir / "HEAD"
+    if head_file is not None and head_file.is_file():
+        branch = _read_git_head(head_file)
+        if branch:
+            return branch
     try:
+        from ._platform import sanitized_subprocess_env
+
+        env = sanitized_subprocess_env(
+            os.environ,
+            drop_names={*(_BLOCKED_ENV_NAMES - {"PATH"}), *_GIT_REDIR_ENV_NAMES},
+            drop_prefixes=_BLOCKED_ENV_PREFIXES,
+        )
+        env["GIT_TERMINAL_PROMPT"] = "0"
         proc = subprocess.run(
             ["git", "--no-optional-locks", "branch", "--show-current"],
             check=False,
             cwd=str(root), stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=2, close_fds=True,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env=env,
         )
         if proc.returncode == 0:
             return proc.stdout.strip() or "HEAD"

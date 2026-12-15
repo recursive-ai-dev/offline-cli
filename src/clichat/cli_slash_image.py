@@ -270,7 +270,7 @@ def _handle_image_command(
             return False, None
         items = session.history
         if args:
-            if not args.isdigit() or int(args) <= 0:
+            if not (args.isascii() and args.isdigit()) or int(args) <= 0:
                 _cli.console.print("[red]Usage: /history [positive_count][/red]")
                 return False, None
             items = items[-int(args) :]

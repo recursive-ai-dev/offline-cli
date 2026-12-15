@@ -233,7 +233,8 @@ def get_index_metadata(db_path: Path) -> Optional[Dict[str, Any]]:
     if not db_path.is_file():
         return None
     try:
-        conn = sqlite3.connect(str(db_path))
+        uri_path = _url_quote(str(db_path), safe="/:\\")
+        conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=5.0)
     except sqlite3.Error:
         return None
     try:
@@ -317,6 +318,7 @@ def chunk_text_with_lines(
         return []
 
     chunks: List[Tuple[int, int, str]] = []
+    emitted_ranges: set = set()
     start_idx = 0
     total = len(lines)
     while start_idx < total:
@@ -339,7 +341,12 @@ def chunk_text_with_lines(
 
         if actual_start < actual_end:
             chunk_body = "\n".join(lines[actual_start:actual_end]).rstrip()
-            if chunk_body:
+            # Blank-line trimming can shrink a window to a range an earlier
+            # (overlapping) window already emitted verbatim; storing/embed-
+            # ding that exact duplicate wastes index space and yields
+            # duplicate citations, so skip identical ranges.
+            if chunk_body and (actual_start, actual_end) not in emitted_ranges:
+                emitted_ranges.add((actual_start, actual_end))
                 chunks.append((actual_start + 1, actual_end, chunk_body))
 
         if end_idx >= total:
@@ -391,9 +398,18 @@ def _pack_vector(vec: List[float]) -> bytes:
 
 
 def _unpack_vector(blob: bytes) -> array.array:
-    """Unpack float32 bytes into an array.array('f')."""
+    """Unpack float32 bytes into an array.array('f'), validating the blob.
+
+    Raises ValueError/TypeError on corrupt rows (non-bytes or a byte length
+    that is not a whole number of float32s) so callers can skip the row and
+    degrade to FTS instead of crashing the whole query.
+    """
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise TypeError(f"vector blob must be bytes, got {type(blob).__name__}")
     arr = array.array("f")
-    arr.frombytes(blob)
+    if len(blob) % arr.itemsize != 0:
+        raise ValueError("vector blob length is not a multiple of float32 size")
+    arr.frombytes(bytes(blob))
     return arr
 
 
@@ -446,9 +462,17 @@ def _embed_texts(
     vectors: List[Optional[List[float]]] = []
     dim: Optional[int] = None
     try:
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            raw_out = safe_embed(llm, batch)
+        def _embed_batch_aligned(batch: List[str]) -> List[Optional[List[float]]]:
+            """Embed one batch, bisecting on failure so one bad text yields
+            a single None instead of discarding every vector in the batch."""
+            nonlocal dim
+            try:
+                raw_out = safe_embed(llm, batch)
+            except Exception:
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    return _embed_batch_aligned(batch[:mid]) + _embed_batch_aligned(batch[mid:])
+                return [None]
             if (
                 len(batch) == 1
                 and isinstance(raw_out, list)
@@ -460,12 +484,18 @@ def _embed_texts(
                 batch_items = raw_out
             else:
                 batch_items = [None] * len(batch)
-
-            for item in batch_items:
+            aligned: List[Optional[List[float]]] = []
+            for item in batch_items[: len(batch)]:
                 vec = _coerce_single_embedding(item)
                 if vec is not None and dim is None:
                     dim = len(vec)
-                vectors.append(vec)
+                aligned.append(vec)
+            # Short backend output must not misalign texts/vectors.
+            aligned.extend([None] * (len(batch) - len(aligned)))
+            return aligned
+
+        for i in range(0, len(texts), batch_size):
+            vectors.extend(_embed_batch_aligned(texts[i : i + batch_size]))
     finally:
         if hasattr(llm, "close"):
             try:
@@ -682,6 +712,10 @@ def query_index(
 
     if top_k <= 0:
         raise ValueError("top_k must be positive")
+    if top_k > 100:
+        # FTS/vector candidate limits scale with top_k; cap it so a stray
+        # config value cannot turn a query into an unbounded scan.
+        top_k = 100
     db_path = resolve_index_path(index_name, index_dir)
     if not db_path.is_file():
         raise FileNotFoundError(f"Index '{index_name}' not found at {db_path}")
@@ -694,7 +728,19 @@ def query_index(
         conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
         # Read meta
-        meta = {str(k): str(v) for k, v in conn.execute("SELECT key, value FROM meta").fetchall()}
+        try:
+            meta = {str(k): str(v) for k, v in conn.execute("SELECT key, value FROM meta").fetchall()}
+        except sqlite3.Error as e:
+            raise ValueError(
+                f"Corrupt or unsupported RAG index '{index_name}' at {db_path}: {e}"
+            ) from e
+        try:
+            int(meta.get("embedding_dim") or 0)
+        except ValueError as e:
+            raise ValueError(
+                f"Corrupt or unsupported RAG index '{index_name}' at {db_path}: "
+                f"invalid embedding_dim metadata"
+            ) from e
 
         # O(1) emptiness check instead of full table scan
         empty_check = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone()
@@ -773,7 +819,15 @@ def query_index(
                         if not rows:
                             break
                         for cid, blob in rows:
-                            sim = _cosine_dot(q_vec, _unpack_vector(blob))
+                            try:
+                                vec = _unpack_vector(blob)
+                                if len(vec) != stored_dim:
+                                    continue
+                                sim = _cosine_dot(q_vec, vec)
+                            except (ValueError, TypeError, OverflowError):
+                                # One corrupt embedding row must not sink
+                                # otherwise-usable FTS/hybrid results.
+                                continue
                             if sim > 0.0:
                                 if len(heap) < vec_limit:
                                     heapq.heappush(heap, (sim, -cid))

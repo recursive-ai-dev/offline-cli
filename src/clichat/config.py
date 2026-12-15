@@ -1,9 +1,10 @@
 """Persistent user configuration and sampling presets for clichat."""
 
 import copy
+import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -14,7 +15,50 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
         tomllib = None  # type: ignore[assignment]
 
 from ._paths import config_file as _default_config_file
+from .runtime_settings import _normalize_ctx_policy as _normalize_ctx_policy_config
+from .runtime_settings import _normalize_kv_type as _normalize_kv_type_config
 from .runtime_settings import _normalize_numa as _normalize_numa_config
+
+# Inclusive (min, max) ranges enforced at config load so invalid values fail
+# with a clear "Config 'key' ..." error instead of exploding inside the
+# session setters or being silently clamped there. Upper None = unbounded.
+_SAMPLING_RANGES: Dict[str, Tuple[float, Optional[float]]] = {
+    "temperature": (0.0, 2.0),
+    "top_p": (0.0, 1.0),
+    "min_p": (0.0, 1.0),
+    "repeat_penalty": (0.0, None),
+}
+_INT_RANGES: Dict[str, Tuple[int, Optional[int]]] = {
+    "ctx_size": (1, None),
+    "threads": (0, None),
+    "threads_batch": (0, None),
+    "batch_size": (1, None),
+    "ubatch_size": (1, None),
+    "top_k": (0, None),
+    "seed": (-1, 2_147_483_647),
+    "image_steps": (1, 200),
+    "rag_top_k": (1, 100),
+}
+
+
+def _validated_sampling_number(key: str, val: float, *, context: str) -> float:
+    """Return ``val`` if finite and in the key's range, else raise ValueError."""
+    number = float(val)
+    if not math.isfinite(number):
+        raise ValueError(f"{context} '{key}' must be a finite number (got {val!r})")
+    low, high = _SAMPLING_RANGES[key]
+    if number < low or (high is not None and number > high):
+        bound = f">= {low:g}" if high is None else f"between {low:g} and {high:g}"
+        raise ValueError(f"{context} '{key}' must be {bound} (got {val!r})")
+    return number
+
+
+def _validated_int_range(key: str, val: int, *, context: str) -> int:
+    low, high = _INT_RANGES[key]
+    if val < low or (high is not None and val > high):
+        bound = f">= {low}" if high is None else f"between {low} and {high}"
+        raise ValueError(f"{context} '{key}' must be {bound} (got {val})")
+    return int(val)
 
 CONFIG_PATH = _default_config_file()
 
@@ -141,7 +185,9 @@ def get_config_path(config_path: Optional[Path] = None) -> Path:
     env_path = os.environ.get("CLICHAT_CONFIG", "").strip()
     if env_path:
         return Path(env_path).expanduser()
-    return CONFIG_PATH
+    # Call-time resolution: CLICHAT_HOME/XDG set after import must take
+    # effect (CONFIG_PATH remains an import-time snapshot for compat).
+    return _default_config_file()
 
 
 def _normalize_key(raw_key: str) -> str:
@@ -160,11 +206,15 @@ def _normalize_preset_values(raw: Dict[str, Any], name: str) -> Dict[str, Any]:
         if key in ("temperature", "top_p", "min_p", "repeat_penalty"):
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ValueError(f"Preset '{name}' field '{key}' must be a number")
-            normalized[key] = float(val)
+            normalized[key] = _validated_sampling_number(
+                key, float(val), context=f"Preset '{name}' field"
+            )
         elif key in ("top_k", "seed"):
             if isinstance(val, bool) or not isinstance(val, int):
                 raise ValueError(f"Preset '{name}' field '{key}' must be an integer")
-            normalized[key] = int(val)
+            normalized[key] = _validated_int_range(
+                key, int(val), context=f"Preset '{name}' field"
+            )
         elif key == "max_tokens":
             if val is None:
                 normalized[key] = None
@@ -228,10 +278,29 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
                 defaults[key] = val.strip()
             else:
                 raise ValueError("Config 'image_negative_prompt' must be a string")
-        elif key in ("ctx_policy", "kv_type", "image_sampler", "image_scheduler"):
+        elif key in ("ctx_policy", "kv_type"):
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"Config '{key}' must be a string")
-            defaults[key] = val.strip().lower()
+            try:
+                defaults[key] = (
+                    _normalize_ctx_policy_config(val)
+                    if key == "ctx_policy"
+                    else _normalize_kv_type_config(val)
+                )
+            except ValueError as e:
+                raise ValueError(f"Config '{key}': {e}") from e
+        elif key in ("image_sampler", "image_scheduler"):
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"Config '{key}' must be a string")
+            cleaned = val.strip().lower()
+            from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS
+
+            allowed = IMAGE_SAMPLERS if key == "image_sampler" else IMAGE_SCHEDULERS
+            if cleaned != "auto" and cleaned not in allowed:
+                raise ValueError(
+                    f"Config '{key}' must be one of: auto, {', '.join(allowed)} (got '{cleaned}')"
+                )
+            defaults[key] = cleaned
         elif key == "ctx_warn_pct":
             if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= 100:
                 raise ValueError("Config 'ctx_warn_pct' must be an integer between 1 and 100")
@@ -248,19 +317,29 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
         ):
             if isinstance(val, bool) or not isinstance(val, int):
                 raise ValueError(f"Config '{key}' must be an integer")
-            defaults[key] = int(val)
+            defaults[key] = _validated_int_range(key, int(val), context="Config")
         elif key in ("image_width", "image_height"):
             if val is None:
                 defaults[key] = None
-            elif isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-                raise ValueError(f"Config '{key}' must be a positive integer")
+            elif isinstance(val, bool) or not isinstance(val, int) or val <= 0 or val > 4096:
+                raise ValueError(
+                    f"Config '{key}' must be a positive integer no greater than 4096"
+                )
             else:
                 defaults[key] = int(val)
         elif key == "image_cfg_scale":
             if val is None:
                 defaults[key] = None
-            elif isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) < 0:
-                raise ValueError("Config 'image_cfg_scale' must be a non-negative number")
+            elif (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) < 0
+                or float(val) > 50
+            ):
+                raise ValueError(
+                    "Config 'image_cfg_scale' must be a finite number between 0 and 50"
+                )
             else:
                 defaults[key] = float(val)
         elif key == "max_tokens":
@@ -273,7 +352,17 @@ def _extract_defaults_dict(data: Dict[str, Any]) -> Dict[str, Any]:
         elif key in ("temperature", "top_p", "min_p", "repeat_penalty"):
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ValueError(f"Config '{key}' must be a number")
-            defaults[key] = float(val)
+            defaults[key] = _validated_sampling_number(key, float(val), context="Config")
+
+    if (
+        "batch_size" in defaults
+        and "ubatch_size" in defaults
+        and defaults["ubatch_size"] > defaults["batch_size"]
+    ):
+        raise ValueError(
+            f"Config 'ubatch_size' ({defaults['ubatch_size']}) must not exceed "
+            f"'batch_size' ({defaults['batch_size']})"
+        )
 
     return defaults
 

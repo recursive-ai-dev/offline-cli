@@ -261,7 +261,12 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         llm = getattr(self, "llm", None)
         if llm is not None:
             if hasattr(llm, "close"):
-                llm.close()
+                try:
+                    llm.close()
+                except Exception:
+                    pass
+            # Always drop the reference even if close() raised, so a failing
+            # native close cannot wedge the session as loaded.
             self.llm = None
         if hasattr(self, "_sys_support_cache"):
             self._sys_support_cache.clear()
@@ -556,7 +561,8 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         grammar: Any = None,
     ) -> Any:
         """Start a streaming chat completion using current sampling settings."""
-        assert self.llm is not None
+        if self.llm is None:
+            raise RuntimeError("Cannot generate: no model is loaded")
         outbound = self._prepare_outbound_messages(messages, record_notice=True)
         kwargs: Dict[str, Any] = {
             "messages": outbound,
@@ -589,15 +595,24 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         stop: Optional[List[str]] = None,
         response_format: Optional[dict] = None,
         grammar: Any = None,
+        prompt_tokens_hint: Any = _UNSET,
     ) -> Generator[str, None, None]:
-        """Stream completion tokens, record stats, and invoke commit/empty hooks."""
+        """Stream completion tokens, record stats, and invoke commit/empty hooks.
+
+        ``prompt_tokens_hint`` lets callers that already counted the prompt
+        (context preparation / ``complete``) pass the value through instead
+        of paying a second full tokenization. Without a hint, the prompt is
+        counted only when stats will actually be recorded.
+        """
         assistant_content = ""
         chunk_count = 0
         t_start = time.perf_counter()
         t_first: Optional[float] = None
         stream: Any = None
         prompt_tokens: Optional[int] = None
-        if self.llm is not None and messages:
+        if prompt_tokens_hint is not _UNSET:
+            prompt_tokens = prompt_tokens_hint
+        elif record_stats and self.llm is not None and messages:
             try:
                 prompt_tokens = self._count_messages_tokens(messages)["used"]
             except Exception:
@@ -678,6 +693,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
         saved_messages = copy.deepcopy([dict(m) for m in self.messages])
         self.last_rag_sources = []
         self._turn_rag_prompt = None
+        prompt_tokens_hint: Optional[int] = None
         try:
             if self.rag_enabled and self.rag_index:
                 latest_user = next(
@@ -698,7 +714,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
                         self._turn_rag_prompt = format_rag_prompt(
                             str(latest_user), self.last_rag_sources
                         )
-            self._prepare_context_for_chat()
+            prompt_tokens_hint = self._prepare_context_for_chat()
         except Exception:
             self._turn_rag_prompt = None
             self._turn_rag_query = None
@@ -739,6 +755,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
                 max_tokens=self.max_tokens,
                 on_commit=_on_commit,
                 on_empty=_on_empty,
+                prompt_tokens_hint=prompt_tokens_hint,
             )
         finally:
             self._turn_rag_prompt = None
@@ -1212,6 +1229,7 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
             stop=stop,
             response_format=response_format,
             grammar=grammar,
+            prompt_tokens_hint=token_info["used"],
         )
 
     def _execute_local_tool(self, name: str, arguments: Dict[str, Any], root: Path) -> str:

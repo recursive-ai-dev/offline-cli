@@ -43,8 +43,13 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 2; }
 
 usage() {
-    sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    # Print the leading comment block only (stop at first non-comment line),
+    # so code lines never leak into --help output if the header grows.
+    awk 'NR<3{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOURCE[0]}"
 }
+
+# Top-level project files synced alongside src/ (single list for check+apply).
+TOP_LEVEL_FILES=(pyproject.toml MANIFEST.in README.md LICENSE install.sh update-paths.sh)
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -110,6 +115,12 @@ mount_usb() {
                 lubuntu_*) : ;;
                 *) continue ;;
             esac
+            # When lsblk reports a transport, require USB: a cloned label on
+            # an internal disk (tran=sata/nvme) must never be auto-mounted
+            # and then --delete-synced. Empty TRAN = unknown, keep old logic.
+            if [ -n "$tran" ] && [ "$tran" != "usb" ]; then
+                continue
+            fi
             # The host disk may carry the same lubuntu_* label (the stick
             # was cloned from it). Never touch a mounted partition — in
             # particular not the host's root filesystem.
@@ -135,6 +146,10 @@ mount_usb() {
     mounted_dev="$(findmnt -n -o SOURCE --target "$MOUNT_POINT" 2>/dev/null)"
     [ "$mounted_dev" = "$DEVICE" ] \
         || die "mount verification failed: $MOUNT_POINT is $mounted_dev, expected $DEVICE"
+    # Re-verify the mounted filesystem really is the stick before any
+    # --delete rsync runs against it (the EXIT trap unmounts on die).
+    is_usb_root "$MOUNT_POINT" \
+        || die "$DEVICE mounted at $MOUNT_POINT does not look like the clichat USB stick (missing opt/clichat or home/woez/clitool) — refusing to sync"
     USB_ROOT="$MOUNT_POINT"
 }
 
@@ -234,10 +249,17 @@ check_target() {
     else
         say "  CURRENT (src/)"
     fi
-    if ! cmp -s "$SOURCE_DIR/pyproject.toml" "$target/pyproject.toml" 2>/dev/null; then
-        say "  pyproject.toml differs (check dependencies before syncing)"
-        rc=1
-    fi
+    local _tf
+    for _tf in "${TOP_LEVEL_FILES[@]}"; do
+        if ! cmp -s "$SOURCE_DIR/$_tf" "$target/$_tf" 2>/dev/null; then
+            if [ "$_tf" = "pyproject.toml" ]; then
+                say "  pyproject.toml differs (check dependencies before syncing)"
+            else
+                say "  $_tf differs"
+            fi
+            rc=1
+        fi
+    done
     if [ "$kind" = install ] && [ -n "$USB_ROOT" ]; then
         local link="$USB_ROOT/usr/local/bin/clichat"
         if [ -L "$link" ]; then
@@ -258,7 +280,7 @@ apply_target() {
     # a target whose src/ is already synced never receives them (e.g. the
     # home clone on its first run after update-paths.sh was introduced).
     local files_current=1 _f
-    for _f in pyproject.toml README.md LICENSE install.sh update-paths.sh; do
+    for _f in "${TOP_LEVEL_FILES[@]}"; do
         if [ -f "$SOURCE_DIR/$_f" ]; then
             cmp -s "$SOURCE_DIR/$_f" "$target/$_f" 2>/dev/null || files_current=0
         fi
@@ -284,7 +306,7 @@ apply_target() {
         run_rsync -a "${dry[@]}" --delete --exclude=__pycache__/ \
             -- "$SOURCE_DIR/src/" "$target/src/" || return 1
         local f
-        for f in pyproject.toml README.md LICENSE install.sh update-paths.sh; do
+        for f in "${TOP_LEVEL_FILES[@]}"; do
             [ -f "$SOURCE_DIR/$f" ] || continue
             run_rsync -a "${dry[@]}" -- "$SOURCE_DIR/$f" "$target/$f" || return 1
         done

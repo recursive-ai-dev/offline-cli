@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from .image_gen import ImageSession
 from .models import ModelManager
 from .prompts import (
+    MAX_ATTACHMENT_BYTES,
     get_prompt_dir,
     list_prompt_profiles,
     parse_prompt_card,
@@ -782,6 +783,19 @@ def _stdin_has_real_fd() -> bool:
         return False
 
 
+def _validate_tools_root(root: Any, diag: Console) -> Path:
+    """Resolve a tools workspace and fail fast unless it is a directory.
+
+    Called *before* the (expensive) model load so a bad --tools-root is a
+    clean CLI error instead of every tool call failing after load.
+    """
+    resolved = Path(root).expanduser().resolve()
+    if not resolved.is_dir():
+        diag.print(f"[red]Tools workspace is not a directory:[/red] {escape(str(resolved))}")
+        raise typer.Exit(1)
+    return resolved
+
+
 def _make_tool_approval_fn(diag_console: Console):
     """Build an explicit per-call confirmation prompt for sandboxed local tools."""
 
@@ -870,8 +884,33 @@ def _assemble_ask_prompt(
 
     stdin_text = ""
     if allow_stdin and not sys.stdin.isatty():
+        # Bounded read: a piped binary/huge stream must not consume
+        # unbounded memory or die with an uncaught decode traceback
+        # before the model even loads. Same 4 MiB cap as --file context.
+        limit_mib = max(1, MAX_ATTACHMENT_BYTES // (1024 * 1024))
         try:
-            stdin_text = sys.stdin.read()
+            buffer = getattr(sys.stdin, "buffer", None)
+            if buffer is not None:
+                raw = buffer.read(MAX_ATTACHMENT_BYTES + 1)
+                if len(raw) > MAX_ATTACHMENT_BYTES:
+                    diag.print(
+                        f"[red]Piped stdin exceeds the {limit_mib} MiB input "
+                        f"limit; pipe a smaller excerpt or attach files with --file[/red]"
+                    )
+                    raise typer.Exit(1)
+                try:
+                    stdin_text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    diag.print("[red]Piped stdin is not valid UTF-8 text[/red]")
+                    raise typer.Exit(1) from None
+            else:
+                stdin_text = sys.stdin.read(MAX_ATTACHMENT_BYTES + 1)
+                if len(stdin_text) > MAX_ATTACHMENT_BYTES:
+                    diag.print(
+                        f"[red]Piped stdin exceeds the {limit_mib} MiB input "
+                        f"limit; pipe a smaller excerpt or attach files with --file[/red]"
+                    )
+                    raise typer.Exit(1)
         except OSError:
             stdin_text = ""
 
@@ -919,7 +958,7 @@ def _resolve_ask_constraints(
         try:
             from llama_cpp import LlamaGrammar
 
-            grammar_text = expanded.read_text(encoding="utf-8")
+            grammar_text = read_bounded_text_file(expanded, label=str(grammar_path))
             return None, grammar_from_string(LlamaGrammar, grammar_text)
         except Exception as e:
             diag.print(f"[red]Invalid GBNF grammar:[/red] {escape(str(e))}")
@@ -933,7 +972,7 @@ def _resolve_ask_constraints(
         try:
             from llama_cpp import LlamaGrammar
 
-            schema_text = expanded.read_text(encoding="utf-8")
+            schema_text = read_bounded_text_file(expanded, label=str(json_schema_path))
             return None, grammar_from_json_schema(LlamaGrammar, schema_text)
         except Exception as e:
             diag.print(f"[red]Invalid JSON schema:[/red] {escape(str(e))}")

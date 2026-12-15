@@ -225,8 +225,12 @@ class ContextWindowMixin:
             break
         return True
 
-    def _prepare_context_for_chat(self) -> None:
-        """Enforce ctx_policy before inference when prompt tokens exceed headroom."""
+    def _prepare_context_for_chat(self) -> int:
+        """Enforce ctx_policy before inference when prompt tokens exceed headroom.
+
+        Returns the final prompt token count so streaming callers can reuse
+        it for stats instead of re-tokenizing the whole prompt.
+        """
         self.last_context_notice = None
         self.last_prompt_notice = None
         self._ensure_system_message()
@@ -245,7 +249,7 @@ class ContextWindowMixin:
                     f"Context near limit ({used}/{self.ctx_size} tokens; "
                     f"{self.ctx_size - used} remaining for generation)"
                 )
-            return
+            return used
 
         if self.ctx_policy == "error":
             raise ContextOverflowError(
@@ -308,6 +312,7 @@ class ContextWindowMixin:
                 f"Context near limit ({used}/{self.ctx_size} tokens; "
                 f"{self.ctx_size - used} remaining for generation)"
             )
+        return used
 
     def _estimate_message_tokens(self, msg: dict) -> int:
         """Approximate token count for one message, cached per session.
@@ -326,7 +331,7 @@ class ContextWindowMixin:
         if msg.get("tool_calls"):
             parts.append(json.dumps(msg["tool_calls"], sort_keys=True, default=str))
         key_text = "\n".join(parts)
-        key = hashlib.md5(key_text.encode("utf-8", errors="ignore")).hexdigest()
+        key = hashlib.sha256(key_text.encode("utf-8", errors="ignore")).hexdigest()
         cached = cache.get(key)
         if cached is not None:
             return cached

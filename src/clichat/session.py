@@ -1,13 +1,18 @@
 """Session lifecycle management: save/load/recover of session files."""
 
+from __future__ import annotations
+
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from rich.markup import escape
 from rich.panel import Panel
 
 from ._atomic import get_backup_path
-from .chat import ChatSession, filter_sessions, inspect_session_file
+from .session_store import filter_sessions, inspect_session_file
+
+if TYPE_CHECKING:
+    from .chat import ChatSession
 
 
 def _resolve_session_path(target: str, *, for_save: bool) -> Path:

@@ -2,7 +2,6 @@
 
 import ctypes
 import math
-import multiprocessing
 import os
 import secrets
 import tempfile
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ._atomic import _fsync_dir
+from ._platform import available_cpu_count, release_unused_memory
 from .info import probe_gguf_kind
 
 try:
@@ -374,7 +374,7 @@ class ImageSession:
     def _effective_threads(self) -> int:
         if self.threads > 0:
             return self.threads
-        return max(multiprocessing.cpu_count() // 2, 1)
+        return max(available_cpu_count() // 2, 1)
 
     def _build_sd_kwargs(self) -> Dict[str, Any]:
         kwargs: Dict[str, Any] = {
@@ -448,6 +448,9 @@ class ImageSession:
                 except Exception:
                     pass
             self.sd = None
+            # Diffusion contexts are large; return heap pages to the OS so a
+            # long-lived chat can switch models without permanent RSS growth.
+            release_unused_memory()
 
     def __enter__(self) -> "ImageSession":
         return self

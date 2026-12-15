@@ -10,11 +10,10 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.prompt import Prompt
 
-from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS
+from . import runtime_settings as _runtime_settings
 from .models import ModelManager
 from .prompts import list_prompt_profiles, profile_display_name
-from .rag import list_indexes
-from .runtime_settings import CTX_POLICIES, KV_TYPES, NUMA_MODES
+from .runtime_settings import CTX_POLICIES
 
 SLASH_COMMANDS: List[str] = [
     "/help",
@@ -203,6 +202,8 @@ def complete_candidates(
     image_mode: bool = False,
 ) -> List[str]:
     """Compute context-aware completion candidates for the interactive chat prompt."""
+    from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS
+
     stripped_left = line_buffer.lstrip()
     if not stripped_left.startswith("/"):
         if not image_mode and text.startswith("@") and len(text) >= 1:
@@ -252,11 +253,11 @@ def complete_candidates(
             if subkey in ("chat_format", "format"):
                 return [fmt for fmt in COMMON_CHAT_FORMATS if fmt.startswith(text)]
             if subkey == "kv_type":
-                return [k for k in KV_TYPES if k.startswith(text.lower())]
+                return [k for k in _runtime_settings.KV_TYPES if k.startswith(text.lower())]
             if subkey == "ctx_policy":
                 return [p for p in CTX_POLICIES if p.startswith(text.lower())]
             if subkey == "numa":
-                return [n for n in NUMA_MODES if n.startswith(text.lower())]
+                return [n for n in _runtime_settings.NUMA_MODES if n.startswith(text.lower())]
             if subkey in ("markdown", "md", "speed", "mlock"):
                 return [v for v in ("on", "off") if v.startswith(text.lower())]
         return []
@@ -268,6 +269,8 @@ def complete_candidates(
         return [v for v in ("on", "off") if v.startswith(text)]
 
     if cmd == "/rag" and arg_index == 1:
+        from .rag import list_indexes
+
         idx_names = [item["name"] for item in list_indexes()]
         candidates = ["on", "off", *idx_names]
         return [c for c in candidates if c.lower().startswith(text.lower())]

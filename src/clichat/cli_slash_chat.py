@@ -6,13 +6,19 @@ compatibility.  Anything tests may reassign on ``clichat.main`` (``console``,
 time* via ``_cli``, never captured at import time.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional
 
 from rich.markup import escape
 from rich.panel import Panel
 
-from .chat import CTX_POLICIES, ChatSession, ContextOverflowError
+from .context_window import ContextOverflowError
+from .runtime_settings import CTX_POLICIES
+
+if TYPE_CHECKING:
+    from .chat import ChatSession
 from .cli_helpers import (
     _handle_char,
     _handle_charfile,
@@ -41,7 +47,6 @@ from .info import extract_model_info, inspect_gguf, probe_gguf_kind
 from .prompts import inject_attachments_into_message, read_attachment
 from .rag import build_index, list_indexes, resolve_index_path
 from .session import _handle_load, _handle_recover, _handle_save
-from .terminal import stream_assistant_output
 
 
 def _send_chat_message(session: ChatSession, raw_text: str) -> None:
@@ -75,6 +80,8 @@ def _send_chat_message(session: ChatSession, raw_text: str) -> None:
                 rag_query=raw_text,
             )
             if reply:
+                from .terminal import stream_assistant_output
+
                 stream_assistant_output(_cli.console, [reply], markdown=session.markdown)
             _print_turn_notices(session)
         except KeyboardInterrupt:
@@ -147,6 +154,8 @@ def _dispatch_user_input(
 
 def _stream_response(session: ChatSession, chunks: Iterable[str]) -> None:
     """Stream assistant tokens to console and optionally show RAG, context, & speed info."""
+    from .terminal import stream_assistant_output
+
     _cli.console.print("\n[bold green]Assistant[/bold green]")
     try:
         stream_assistant_output(_cli.console, chunks, markdown=session.markdown)

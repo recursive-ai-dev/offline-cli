@@ -3,11 +3,15 @@
 import csv
 import io
 import json
-import resource
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    resource = None  # type: ignore[assignment]
 
 from ._llama_compat import read_perf_timings, reset_perf_timings, safe_detokenize, safe_tokenize
 from .chat import _REAL_LLAMA_CLS, ChatSession
@@ -33,9 +37,14 @@ def read_memory_metrics() -> Dict[str, int]:
         except OSError:
             pass
 
-    if peak_rss <= 0:
-        ru_max = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        peak_rss = int(ru_max if sys.platform == "darwin" else ru_max * 1024)
+    if peak_rss <= 0 and resource is not None:
+        try:
+            ru_max = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            peak_rss = int(ru_max if sys.platform == "darwin" else ru_max * 1024)
+        except Exception:
+            peak_rss = 0
+    # No /proc (unmounted procfs / CONFIG_MODULES=n kernels) and no rusage:
+    # report zeros rather than crashing bench/startup diagnostics.
     if current_rss <= 0:
         current_rss = peak_rss
 

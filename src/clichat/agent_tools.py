@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ._atomic import atomic_write_text
 from .parsers import parse_all_tool_calls, split_reasoning_and_content
+from .tools import TOOL_CAPABILITIES as _READONLY_TOOL_CAPABILITIES
 from .tools import TOOL_NAMES as READONLY_TOOL_NAMES
 from .tools import TOOL_SCHEMAS as READONLY_TOOL_SCHEMAS
 from .tools import (
@@ -113,6 +114,16 @@ AGENT_WRITE_SCHEMAS: List[Dict[str, Any]] = [
 
 AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [*READONLY_TOOL_SCHEMAS, *AGENT_WRITE_SCHEMAS]
 AGENT_TOOL_NAMES = {item["function"]["name"] for item in AGENT_TOOL_SCHEMAS}
+
+# Unified capability view over the read-only + write/exec registries.  No tool
+# advertises a network capability: run_command additionally hard-blocks
+# network binaries/subcommands and (where available) runs in a netns.
+AGENT_TOOL_CAPABILITIES: Dict[str, frozenset] = {
+    **_READONLY_TOOL_CAPABILITIES,
+    "write_file": frozenset({"filesystem", "offline", "write"}),
+    "edit_file": frozenset({"filesystem", "offline", "write"}),
+    "run_command": frozenset({"filesystem", "offline", "exec"}),
+}
 
 # --------------------------------------------------------------------------- #
 # Limits and policy tables
@@ -847,7 +858,19 @@ def _tool_run_command(
             "Network isolation is required but unavailable (unshare missing or not permitted)"
         )
 
-    base_env = dict(os.environ)
+    # Inherit a sanitized environment: loader-injection vars and proxy vars
+    # (which would invite network egress) are stripped, offline defaults are
+    # forced, then the fixed git/editor overrides are applied.  Per-stage
+    # VAR=value assignments were already validated against the same blocklist.
+    from ._platform import sanitized_subprocess_env
+
+    base_env = sanitized_subprocess_env(
+        os.environ,
+        # PATH is blocked only as a model-supplied assignment; the user's own
+        # inherited PATH must survive or commands cannot be located.
+        drop_names={*(_BLOCKED_ENV_NAMES - {"PATH"}), "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY"},
+        drop_prefixes=_BLOCKED_ENV_PREFIXES,
+    )
     base_env.update({
         "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
         "PAGER": "cat", "GIT_PAGER": "cat",

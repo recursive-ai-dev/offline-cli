@@ -12,8 +12,6 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote as _url_quote
 
-from llama_cpp import Llama
-
 from ._atomic import _fsync_dir
 from ._llama_compat import (
     create_llama_instance,
@@ -21,11 +19,40 @@ from ._llama_compat import (
     safe_embed,
     suppress_stdout_stderr,
 )
+from ._paths import indexes_dir as _default_indexes_dir
 from .tools import _open_sandbox_fd, sanitize_untrusted_tool_output
 
-_REAL_LLAMA_CLS = Llama
 
-INDEX_DIR = Path.home() / ".local" / "share" / "clichat" / "indexes"
+# ``Llama`` is imported lazily so listing/removing FTS-only indexes (and the
+# CLI fast paths that import this module) never load the native library.
+# ``patch("clichat.rag.Llama")`` still intercepts embedding-model creation.
+def _rag_llama_cls() -> Any:
+    cls = globals().get("Llama")
+    if cls is not None:
+        return cls
+    if "Llama" in globals():
+        return None  # explicitly unavailable (patched to None / import failed)
+    try:
+        from llama_cpp import Llama as _cls
+    except Exception:  # pragma: no cover - missing/unloadable native lib
+        globals()["Llama"] = None
+        return None
+    globals()["Llama"] = _cls
+    globals().setdefault("_REAL_LLAMA_CLS", _cls)
+    return _cls
+
+
+def __getattr__(name: str) -> Any:
+    if name == "Llama":
+        return _rag_llama_cls()
+    if name == "_REAL_LLAMA_CLS":
+        cls = _rag_llama_cls()
+        globals().setdefault("_REAL_LLAMA_CLS", cls)
+        return globals()["_REAL_LLAMA_CLS"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+INDEX_DIR = _default_indexes_dir()
 
 INDEXABLE_EXTENSIONS = {
     ".md",
@@ -379,6 +406,12 @@ def _cosine_dot(vec_a: List[float], vec_b: array.array) -> float:
 
 def _open_embed_llama(model_path: str, *, batch_size: int = 512) -> Any:
     """Open a CPU-only Llama instance in embedding=True mode across llama-cpp-python versions."""
+    Llama = _rag_llama_cls()
+    if Llama is None:
+        raise RuntimeError(
+            "llama-cpp-python is not available; embedding-based RAG retrieval is "
+            "unavailable (FTS5-only search still works where supported)"
+        )
     kwargs: Dict[str, Any] = {
         "model_path": str(model_path),
         "embedding": True,
@@ -393,7 +426,7 @@ def _open_embed_llama(model_path: str, *, batch_size: int = 512) -> Any:
     if pooling_mean is not None:
         kwargs["pooling_type"] = pooling_mean
 
-    if Llama is _REAL_LLAMA_CLS:
+    if Llama is globals().get("_REAL_LLAMA_CLS", Llama):
         with suppress_stdout_stderr(disable=False):
             return create_llama_instance(Llama, kwargs)
     return create_llama_instance(Llama, kwargs)

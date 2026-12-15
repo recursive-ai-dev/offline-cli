@@ -93,6 +93,43 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
 
 TOOL_NAMES = {item["function"]["name"] for item in TOOL_SCHEMAS}
 
+# Capability registry: every advertised tool is local/offline by construction.
+# ``filter_tool_schemas`` lets callers strip capability classes (e.g. ``exec``)
+# from the model's context entirely instead of advertising unreachable tools.
+TOOL_CAPABILITIES: Dict[str, frozenset] = {
+    "list_files": frozenset({"filesystem", "offline", "read"}),
+    "search_files": frozenset({"filesystem", "offline", "read"}),
+    "read_file": frozenset({"filesystem", "offline", "read"}),
+    "calc": frozenset({"compute", "offline"}),
+}
+
+
+def tool_capabilities(name: str) -> frozenset:
+    """Return the capability set for a read-only tool (empty if unknown)."""
+    caps = TOOL_CAPABILITIES.get(name)
+    if caps is None:
+        from .agent_tools import AGENT_TOOL_CAPABILITIES
+
+        caps = AGENT_TOOL_CAPABILITIES.get(name, frozenset())
+    return caps
+
+
+def filter_tool_schemas(
+    schemas: List[Dict[str, Any]],
+    *,
+    exclude_capabilities=(),
+) -> List[Dict[str, Any]]:
+    """Return ``schemas`` minus any tool carrying an excluded capability."""
+    excluded = {str(c) for c in exclude_capabilities}
+    if not excluded:
+        return list(schemas)
+    kept: List[Dict[str, Any]] = []
+    for schema in schemas:
+        name = str(schema.get("function", {}).get("name") or "")
+        if tool_capabilities(name).isdisjoint(excluded):
+            kept.append(schema)
+    return kept
+
 _MATH_BINARY_OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,

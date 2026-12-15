@@ -13,9 +13,10 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
     except ModuleNotFoundError:
         tomllib = None  # type: ignore[assignment]
 
+from ._paths import config_file as _default_config_file
 from .runtime_settings import _normalize_numa as _normalize_numa_config
 
-CONFIG_PATH = Path.home() / ".config" / "clichat" / "config.toml"
+CONFIG_PATH = _default_config_file()
 
 BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
     "precise": {

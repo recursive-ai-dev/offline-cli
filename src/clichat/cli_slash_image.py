@@ -6,8 +6,10 @@ compatibility.  Anything tests may reassign on ``clichat.main`` (``console``,
 ``_cli``, never captured at import time.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from rich.markup import escape
 from rich.panel import Panel
@@ -18,8 +20,10 @@ from .cli_helpers import (
     _render_model_list,
 )
 from .cli_slash_chat import _parse_bool_toggle
-from .image_gen import IMAGE_SAMPLERS, IMAGE_SCHEDULERS, ImageSession
 from .info import inspect_gguf, probe_gguf_kind
+
+if TYPE_CHECKING:
+    from .image_gen import ImageSession
 
 
 def _show_image_help() -> None:
@@ -211,6 +215,8 @@ def _handle_image_command(
         return False, None
     if cmd == "sampler":
         if not args:
+            from .image_gen import IMAGE_SAMPLERS
+
             _cli.console.print(
                 f"[cyan]Sampler:[/cyan] {escape(session.sample_method)}\n"
                 f"[dim]Available: {', '.join(IMAGE_SAMPLERS)}[/dim]"
@@ -224,6 +230,8 @@ def _handle_image_command(
         return False, None
     if cmd == "scheduler":
         if not args:
+            from .image_gen import IMAGE_SCHEDULERS
+
             _cli.console.print(
                 f"[cyan]Scheduler:[/cyan] {escape(session.scheduler)}\n"
                 f"[dim]Available: {', '.join(IMAGE_SCHEDULERS)}[/dim]"

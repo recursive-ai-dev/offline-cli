@@ -1,0 +1,9 @@
+# Keep source distributions clean and reproducible: no bytecode caches,
+# no generated egg-info, no local build trees (see .gitignore).
+global-exclude *.py[cod]
+global-exclude __pycache__/*
+prune src/clichat.egg-info
+prune build
+prune dist
+prune .venv
+prune venv

@@ -49,6 +49,9 @@ from .models import ModelManager
 from .prompts import inject_attachments_into_message
 from .session_store import inspect_session_file
 
+# Max streaming repaint rate for assistant turn cards (~30 Hz).
+_TURN_FLUSH_INTERVAL_S = 1.0 / 30.0
+
 SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/help", "Show commands and keyboard shortcuts"),
     ("/model", "Switch GGUF model (or /model <name|num>)"),
@@ -69,7 +72,9 @@ def default_tui_session_dir() -> Path:
     env = os.environ.get("CLICHAT_TUI_SESSION_DIR", "").strip()
     if env:
         return Path(env).expanduser()
-    return Path.home() / ".local" / "share" / "clichat" / "tui"
+    from ._paths import tui_session_dir as _default_tui_session_dir
+
+    return _default_tui_session_dir()
 
 
 def tui_workspace_slug(workspace_root: Path) -> str:
@@ -454,11 +459,16 @@ class AssistantTurnCard(Vertical):
         self._md_stream: Any = None
         self._t_start = time.perf_counter()
 
-        # Serialized markdown drain loop (H2), event-driven (no idle polling)
+        # Serialized markdown drain loop (H2), event-driven (no idle polling).
+        # Writes are coalesced and rate-limited to ~30 Hz so per-token deltas
+        # do not repaint the full Markdown widget on CPU-bound rigs; the
+        # closing/finalize path bypasses the limit and always flushes.
         self._pending_md_chunks: List[str] = []
         self._stream_closing = False
         self._drain_task: Optional[asyncio.Task] = None
         self._md_wake: Optional[asyncio.Event] = None
+        self._last_md_write_at = 0.0
+        self._last_think_write_at = 0.0
 
     def compose(self) -> ComposeResult:
         self._header_widget = Static(Text(f"Assistant · {self._model_label}"), classes="turn-header")
@@ -475,15 +485,24 @@ class AssistantTurnCard(Vertical):
         self._md_widget = Markdown("")
         yield self._md_widget
 
+    def _flush_thinking_text(self) -> None:
+        if self._think_text is None:
+            return
+        full = "".join(self._thinking_buf)
+        if len(full) > 6000:
+            full = "...\n" + full[-6000:]
+        self._think_text.update(Text(full))
+        self._last_think_write_at = time.monotonic()
+
     def append_thinking(self, delta: str) -> None:
         self._thinking_buf.append(delta)
         if self._think_collapsible is not None and self._show_thinking:
             self._think_collapsible.display = True
-        if self._think_text is not None:
-            full = "".join(self._thinking_buf)
-            if len(full) > 6000:
-                full = "...\n" + full[-6000:]
-            self._think_text.update(Text(full))
+        # Rate-limit widget updates (~30 Hz); finalize() flushes the tail.
+        if self._think_text is not None and (
+            time.monotonic() - self._last_think_write_at >= _TURN_FLUSH_INTERVAL_S
+        ):
+            self._flush_thinking_text()
 
     def append_content(self, delta: str) -> None:
         self._content_buf.append(delta)
@@ -508,9 +527,17 @@ class AssistantTurnCard(Vertical):
             while True:
                 wake.clear()
                 while self._pending_md_chunks:
-                    # Coalesce all pending chunks into a single write
+                    # Coalesce all pending chunks into a single write, at most
+                    # ~30 writes/sec while streaming (finalize bypasses).
+                    if not self._stream_closing and self._last_md_write_at:
+                        delay = _TURN_FLUSH_INTERVAL_S - (time.monotonic() - self._last_md_write_at)
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    if not self._pending_md_chunks:
+                        break
                     chunk = "".join(self._pending_md_chunks)
                     self._pending_md_chunks.clear()
+                    self._last_md_write_at = time.monotonic()
                     if self._md_stream is not None and self.is_mounted:
                         transcript: Optional[VerticalScroll] = None
                         was_near_bottom = False
@@ -549,6 +576,8 @@ class AssistantTurnCard(Vertical):
         if self._think_collapsible is not None and self._thinking_buf:
             self._think_collapsible.title = f"Thought ({elapsed:.1f}s)"
             self._think_collapsible.display = self._show_thinking
+        # Flush any thinking text withheld by the ~30 Hz update throttle.
+        self._flush_thinking_text()
 
         # Signal drain loop to finish and stop stream immediately
         self._stream_closing = True

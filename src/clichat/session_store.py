@@ -7,10 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from . import runtime_settings as _runtime_settings
 from ._atomic import atomic_write_text, get_backup_path
 from .runtime_settings import (
     CTX_POLICIES,
-    KV_TYPES,
     _is_finite_number,
     _is_strict_int,
     _normalize_numa,
@@ -699,7 +699,7 @@ class SessionStoreMixin:
                 target_chat_format = raw_fmt.strip() or None
 
         target_kv_type = self.kv_type
-        if isinstance(data.get("kv_type"), str) and data["kv_type"].strip().lower() in KV_TYPES:
+        if isinstance(data.get("kv_type"), str) and data["kv_type"].strip().lower() in _runtime_settings.KV_TYPES:
             target_kv_type = data["kv_type"].strip().lower()
 
         target_batch = (

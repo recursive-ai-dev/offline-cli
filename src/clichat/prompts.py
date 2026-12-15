@@ -12,7 +12,9 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
-PROMPT_DIR = Path.home() / ".local" / "share" / "clichat" / "prompts"
+from ._paths import prompts_dir as _default_prompts_dir
+
+PROMPT_DIR = _default_prompts_dir()
 PROMPT_EXTENSIONS = {".md", ".markdown", ".txt", ".yaml", ".yml", ".json"}
 MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 

@@ -4,7 +4,13 @@ Re-exported by :mod:`clichat.main` for backward compatibility.  Anything that
 tests may reassign on ``clichat.main`` (``console``, ``MODEL_DIR``, ``Prompt``,
 ``Confirm``, ``_load_user_config_or_exit``, ...) is looked up on that module
 at *call time* via ``_cli``, never captured at import time.
+
+Heavy native-backed classes (``ChatSession``, ``ImageSession``,
+``LlamaGrammar``) are imported locally inside the functions that need them so
+importing this module stays cheap enough for ``--help``/``list`` fast paths.
 """
+
+from __future__ import annotations
 
 import json
 import os
@@ -12,10 +18,9 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import typer
-from llama_cpp import LlamaGrammar
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -29,10 +34,14 @@ from rich.progress import (
 )
 
 from ._llama_compat import grammar_from_json_schema, grammar_from_string
-from .chat import ChatSession
 from .config import load_config, resolve_runtime_settings
-from .image_gen import ImageSession
 from .info import format_bytes, format_params, probe_gguf_kind
+
+if TYPE_CHECKING:
+    from llama_cpp import LlamaGrammar
+
+    from .chat import ChatSession
+    from .image_gen import ImageSession
 from .models import ModelManager
 from .prompts import (
     get_prompt_dir,
@@ -393,6 +402,8 @@ def _build_session_from_settings(
     diag: Console,
 ) -> ChatSession:
     """Construct a ChatSession from resolved settings with consistent error reporting."""
+    from .chat import ChatSession
+
     try:
         session = ChatSession(
             model_path=str(model_path),
@@ -454,6 +465,8 @@ def _build_image_session_from_settings(
     upscaler: Optional[Path] = None,
 ) -> ImageSession:
     """Construct an ImageSession from resolved settings with consistent error reporting."""
+    from .image_gen import ImageSession
+
     eff_width = width if width is not None else settings.get("image_width")
     eff_height = height if height is not None else settings.get("image_height")
     eff_steps = steps if steps is not None else int(settings.get("image_steps", 20))
@@ -904,6 +917,8 @@ def _resolve_ask_constraints(
             diag.print(f"[red]Grammar file not found:[/red] {escape(str(expanded))}")
             raise typer.Exit(1)
         try:
+            from llama_cpp import LlamaGrammar
+
             grammar_text = expanded.read_text(encoding="utf-8")
             return None, grammar_from_string(LlamaGrammar, grammar_text)
         except Exception as e:
@@ -916,6 +931,8 @@ def _resolve_ask_constraints(
             diag.print(f"[red]JSON schema file not found:[/red] {escape(str(expanded))}")
             raise typer.Exit(1)
         try:
+            from llama_cpp import LlamaGrammar
+
             schema_text = expanded.read_text(encoding="utf-8")
             return None, grammar_from_json_schema(LlamaGrammar, schema_text)
         except Exception as e:

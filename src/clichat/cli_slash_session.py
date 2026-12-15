@@ -6,12 +6,15 @@ compatibility.  Anything tests may reassign on ``clichat.main`` (``console``,
 never captured at import time.
 """
 
-from typing import List, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, List, Optional
 
 from rich.markup import escape
 from rich.panel import Panel
 
-from .chat import ChatSession
+if TYPE_CHECKING:
+    from .chat import ChatSession
 
 
 def _handle_edit(session: ChatSession, args: str) -> None:

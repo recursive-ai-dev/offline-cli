@@ -3,7 +3,11 @@
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from .chat import ChatSession
+    from .image_gen import ImageSession
 
 import typer
 from rich.console import Console
@@ -15,13 +19,8 @@ from rich.table import Table
 
 from . import __version__
 from ._atomic import atomic_write_text
-from .bench import (
-    format_batch_records,
-    load_batch_dataset,
-    run_batch_evaluation,
-    run_model_benchmark,
-)
-from .chat import ChatSession, inspect_session_file
+from ._paths import default_model_dir as _default_model_dir
+from ._paths import session_dir as _default_session_dir
 from .cli_helpers import (
     _assemble_ask_prompt,
     _build_image_session_from_settings,
@@ -84,24 +83,58 @@ from .cli_slash_session import _handle_tag as _handle_tag
 from .cli_slash_session import _handle_tokens as _handle_tokens
 from .cli_slash_session import _handle_undo as _handle_undo
 from .config import get_config_path, render_default_config_toml
-from .image_gen import ImageSession
-from .info import format_bytes, inspect_gguf, probe_gguf_kind
 from .models import ModelManager
 from .prompts import get_prompt_dir
-from .rag import (
-    build_index,
-    format_rag_prompt,
-    list_indexes,
-    query_index,
-    resolve_index_path,
-)
 from .session import (
     _clear_crash_recovery_checkpoint,
     _recovery_session_path,
     _update_crash_recovery_checkpoint,
 )
 from .session import _list_saved_session_records as _list_saved_session_records
-from .terminal import ReadlineSession, read_chat_input
+
+# Heavy/native-backed names are resolved lazily (PEP 562) so that
+# ``clichat --help`` / ``--version`` / ``list`` / ``config`` never import
+# llama.cpp, stable-diffusion.cpp, or Textual.  Attribute access still works
+# exactly as before (and unittest ``patch("clichat.main.ChatSession")`` still
+# intercepts), because the first access imports + caches the real object in
+# this module's globals, where patches then shadow it.  Internal call sites
+# use ``_lazy(name)`` which goes through the same module-attribute lookup.
+_LAZY_MAIN_ATTRS = {
+    "ChatSession": ("clichat.chat", "ChatSession"),
+    "ImageSession": ("clichat.image_gen", "ImageSession"),
+    "inspect_session_file": ("clichat.session_store", "inspect_session_file"),
+    "format_bytes": ("clichat.info", "format_bytes"),
+    "inspect_gguf": ("clichat.info", "inspect_gguf"),
+    "probe_gguf_kind": ("clichat.info", "probe_gguf_kind"),
+    "build_index": ("clichat.rag", "build_index"),
+    "format_rag_prompt": ("clichat.rag", "format_rag_prompt"),
+    "list_indexes": ("clichat.rag", "list_indexes"),
+    "query_index": ("clichat.rag", "query_index"),
+    "resolve_index_path": ("clichat.rag", "resolve_index_path"),
+    "format_batch_records": ("clichat.bench", "format_batch_records"),
+    "load_batch_dataset": ("clichat.bench", "load_batch_dataset"),
+    "run_batch_evaluation": ("clichat.bench", "run_batch_evaluation"),
+    "run_model_benchmark": ("clichat.bench", "run_model_benchmark"),
+    "ReadlineSession": ("clichat.terminal", "ReadlineSession"),
+    "read_chat_input": ("clichat.terminal", "read_chat_input"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_MAIN_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    value = getattr(importlib.import_module(target[0]), target[1])
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazy ``clichat.main`` attribute, honouring test patches."""
+    return getattr(sys.modules[__name__], name)
+
 
 app = typer.Typer(
     name="clichat",
@@ -112,8 +145,8 @@ app = typer.Typer(
 
 console = Console()
 err_console = Console(stderr=True)
-MODEL_DIR = Path.home() / "Downloads"
-SESSION_DIR = Path.home() / ".local" / "share" / "clichat" / "sessions"
+MODEL_DIR = _default_model_dir()
+SESSION_DIR = _default_session_dir()
 
 
 def _version_callback(value: bool) -> None:
@@ -273,7 +306,7 @@ def model_info(
         diag_console=console,
     )
     try:
-        info = inspect_gguf(
+        info = _lazy("inspect_gguf")(
             model_path,
             target_ctx=target_ctx,
             kv_type=target_kv,
@@ -307,7 +340,7 @@ def index_command(
 ) -> None:
     """Build, list, or remove offline local RAG indexes."""
     if list_all:
-        indexes = list_indexes()
+        indexes = _lazy("list_indexes")()
         if not indexes:
             console.print("[yellow]No local RAG indexes found.[/yellow]")
             return
@@ -330,7 +363,7 @@ def index_command(
 
     if rm_name:
         try:
-            db_path = resolve_index_path(rm_name)
+            db_path = _lazy("resolve_index_path")(rm_name)
         except ValueError as e:
             console.print(f"[red]{escape(str(e))}[/red]")
             raise typer.Exit(1)
@@ -368,7 +401,7 @@ def index_command(
                 embed_path = str(models[0])
 
     try:
-        res = build_index(directory, name=name, embed_model_path=embed_path)
+        res = _lazy("build_index")(directory, name=name, embed_model_path=embed_path)
     except Exception as e:
         console.print(f"[red]Failed to build index:[/red] {escape(str(e))}")
         raise typer.Exit(1)
@@ -443,7 +476,7 @@ def bench_command(
             except (ValueError, FileNotFoundError) as e:
                 err_console.print(f"[red]{escape(str(e))}[/red]")
                 raise typer.Exit(1)
-            kind = probe_gguf_kind(resolved_p).get("model_kind")
+            kind = _lazy("probe_gguf_kind")(resolved_p).get("model_kind")
             if kind != "text":
                 err_console.print(
                     f"[red]'{escape(resolved_p.name)}' is a {escape(str(kind))} GGUF; "
@@ -465,7 +498,7 @@ def bench_command(
     )
 
     try:
-        rows = run_model_benchmark(
+        rows = _lazy("run_model_benchmark")(
             model_paths=target_paths,
             threads_list=parsed_threads,
             ctx_list=parsed_ctxs,
@@ -508,7 +541,7 @@ def bench_command(
                 "ERR",
                 "-",
                 f"{r['load_s']:.2f}s",
-                format_bytes(r["peak_rss_bytes"]),
+                _lazy("format_bytes")(r["peak_rss_bytes"]),
             )
             err_console.print(f"[red]{escape(r['model'])} error:[/red] {escape(r['error'])}")
         else:
@@ -521,7 +554,7 @@ def bench_command(
                 f"{r['tg_tok_s']:.1f}",
                 f"{r['ttft_s']:.2f}s",
                 f"{r['load_s']:.2f}s",
-                format_bytes(r["peak_rss_bytes"]),
+                _lazy("format_bytes")(r["peak_rss_bytes"]),
             )
     console.print(table)
 
@@ -605,7 +638,7 @@ def batch_command(
         resolved["seed"] = 42
 
     try:
-        rows = load_batch_dataset(dataset)
+        rows = _lazy("load_batch_dataset")(dataset)
     except Exception as e:
         err_console.print(f"[red]Failed to load dataset:[/red] {escape(str(e))}")
         raise typer.Exit(1)
@@ -655,7 +688,7 @@ def batch_command(
         out_fmt = "csv"
 
     try:
-        records = run_batch_evaluation(
+        records = _lazy("run_batch_evaluation")(
             dataset=rows,
             model_paths=target_models,
             settings=resolved,
@@ -668,7 +701,7 @@ def batch_command(
                 f"({rec['completion_tokens']} tok)[/dim]"
             ),
         )
-        serialized = format_batch_records(records, fmt=out_fmt)
+        serialized = _lazy("format_batch_records")(records, fmt=out_fmt)
     except Exception as e:
         err_console.print(f"[red]Batch evaluation failed:[/red] {escape(str(e))}")
         raise typer.Exit(1)
@@ -810,7 +843,7 @@ def chat(
     manager = get_model_manager(effective_dir)
     if effective_index is not None:
         try:
-            idx_path = resolve_index_path(str(effective_index))
+            idx_path = _lazy("resolve_index_path")(str(effective_index))
         except ValueError as e:
             console.print(f"[red]{escape(str(e))}[/red]")
             raise typer.Exit(1)
@@ -832,7 +865,7 @@ def chat(
     model_selector = model if model is not None else resolved.get("model")
     model_path = _select_initial_model(manager, model_selector, interactive=True)
 
-    initial_kind = probe_gguf_kind(model_path)
+    initial_kind = _lazy("probe_gguf_kind")(model_path)
     if initial_kind.get("model_kind") == "audio":
         console.print(
             f"[red]'{escape(model_path.name)}' is an audio/TTS GGUF model, which is not supported in chat.[/red]"
@@ -851,7 +884,7 @@ def chat(
         "image_session": None,
     }
 
-    def _enter_chat_session(target_path: Path, *, show_recovery: bool) -> ChatSession:
+    def _enter_chat_session(target_path: Path, *, show_recovery: bool) -> "ChatSession":
         console.print(f"[green]Loading:[/green] {escape(manager.display_name(target_path))}")
         cs = _build_session_from_settings(
             model_path=target_path,
@@ -891,7 +924,7 @@ def chat(
         if show_recovery:
             recovery_path = _recovery_session_path()
             if recovery_path.is_file():
-                rec_info = inspect_session_file(recovery_path)
+                rec_info = _lazy("inspect_session_file")(recovery_path)
                 if rec_info and rec_info.get("message_count", 0) > 0:
                     console.print(
                         f"[yellow]Crash recovery snapshot found ({rec_info['message_count']} messages, "
@@ -900,7 +933,7 @@ def chat(
                     )
         return cs
 
-    def _enter_image_session(target_path: Path) -> ImageSession:
+    def _enter_image_session(target_path: Path) -> "ImageSession":
         console.print(f"[green]Loading image model:[/green] {escape(manager.display_name(target_path))}")
         img_sess = _build_image_session_from_settings(
             model_path=target_path,
@@ -925,7 +958,7 @@ def chat(
     else:
         state["chat_session"] = _enter_chat_session(model_path, show_recovery=True)
 
-    with ReadlineSession(
+    with _lazy("ReadlineSession")(
         history_file=history_file,
         model_dir_getter=lambda: manager.model_dir,
         session_dir_getter=lambda: SESSION_DIR,
@@ -942,7 +975,7 @@ def chat(
                     img_sess = state["image_session"]
                     assert img_sess is not None
                     try:
-                        user_input = read_chat_input(console, prompt_label="Prompt")
+                        user_input = _lazy("read_chat_input")(console, prompt_label="Prompt")
                     except (KeyboardInterrupt, EOFError):
                         console.print("\n[yellow]Goodbye![/yellow]")
                         break
@@ -963,7 +996,7 @@ def chat(
                     chat_sess = state["chat_session"]
                     assert chat_sess is not None
                     try:
-                        user_input = read_chat_input(console)
+                        user_input = _lazy("read_chat_input")(console)
                     except (KeyboardInterrupt, EOFError):
                         _clear_crash_recovery_checkpoint()
                         console.print("\n[yellow]Goodbye![/yellow]")
@@ -1120,7 +1153,7 @@ def ask(
     manager = get_model_manager(effective_dir)
     if index is not None:
         try:
-            idx_path = resolve_index_path(index)
+            idx_path = _lazy("resolve_index_path")(index)
         except ValueError as e:
             err_console.print(f"[red]{escape(str(e))}[/red]")
             raise typer.Exit(1)
@@ -1148,7 +1181,7 @@ def ask(
         prefer_kind="text",
     )
 
-    kind_info = probe_gguf_kind(model_path)
+    kind_info = _lazy("probe_gguf_kind")(model_path)
     if kind_info.get("model_kind") == "audio":
         err_console.print(
             f"[red]'{escape(model_path.name)}' is an audio/TTS GGUF model, which is not supported by ask.[/red]"
@@ -1197,7 +1230,7 @@ def ask(
     if index is not None:
         try:
             rag_query_text = prompt.strip() if (prompt and prompt.strip()) else full_prompt[:1000]
-            rag_hit = query_index(
+            rag_hit = _lazy("query_index")(
                 index,
                 rag_query_text,
                 top_k=max(1, rag_top_k),
@@ -1206,7 +1239,7 @@ def ask(
             )
             rag_results = rag_hit.get("results", [])
             if rag_results:
-                full_prompt = format_rag_prompt(full_prompt, rag_results)
+                full_prompt = _lazy("format_rag_prompt")(full_prompt, rag_results)
                 cites = ", ".join(r["citation"] for r in rag_results)
                 err_console.print(
                     f"[dim]RAG ({escape(index)}, {rag_hit['mode']}): {escape(cites)}[/dim]"
@@ -1390,7 +1423,7 @@ def imagine_command(
         diag_console=err_console,
         require_kind="image",
     )
-    kind_info = probe_gguf_kind(model_path)
+    kind_info = _lazy("probe_gguf_kind")(model_path)
     if kind_info.get("model_kind") != "image":
         err_console.print(
             f"[red]'{escape(model_path.name)}' is a {escape(str(kind_info.get('model_kind')))} GGUF, "
@@ -1480,7 +1513,15 @@ def _launch_tui(
     show_thinking: bool,
 ) -> None:
     """Launch the full-screen OpenCode-style offline coding agent TUI."""
-    from .tui import ClichatTUI
+    try:
+        from .tui import ClichatTUI
+    except ImportError as exc:
+        # Lean core installs may omit Textual; every other command still works.
+        console.print(
+            f"[red]TUI unavailable ({escape(str(exc))}).[/red] "
+            "Install with [cyan]pip install 'clichat[tui]'[/cyan] or use the classic REPL: [cyan]clichat chat[/cyan]"
+        )
+        raise typer.Exit(1) from exc
 
     resolved, config, flash_attn_override = _resolve_cli_settings(
         ctx,
@@ -1533,7 +1574,7 @@ def _launch_tui(
         except (ValueError, FileNotFoundError) as exc:
             console.print(f"[red]{escape(str(exc))}[/red]")
             raise typer.Exit(1)
-        cand_kind = probe_gguf_kind(cand).get("model_kind")
+        cand_kind = _lazy("probe_gguf_kind")(cand).get("model_kind")
         if cand_kind != "text":
             if model is not None:
                 console.print(
@@ -1544,12 +1585,13 @@ def _launch_tui(
         else:
             initial_path = cand
 
-    def _session_factory(target_path: Path) -> ChatSession:
+    def _session_factory(target_path: Path) -> "ChatSession":
         # Construct ChatSession directly (rather than _build_session_from_settings)
         # so failures on the TUI worker thread propagate their real error message
         # into the transcript instead of printing to stderr behind alt-screen or
         # turning into an empty typer.Exit(1).
-        session = ChatSession(
+        # Resolved via _lazy so patch("clichat.main.ChatSession") intercepts.
+        session = _lazy("ChatSession")(
             model_path=str(target_path),
             ctx_size=resolved["ctx_size"],
             threads=resolved["threads"],

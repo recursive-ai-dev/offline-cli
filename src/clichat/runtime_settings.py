@@ -2,28 +2,53 @@
 
 Extracted from ``chat.py`` so that session-loading and model-reload code can share
 the canonical validation without importing the (much larger) chat module.
+
+``KV_TYPES`` / ``NUMA_MODES`` resolve llama.cpp enum values lazily (PEP 562)
+on first access: merely importing this module — e.g. for config-file parsing
+or string validation — must not load the native llama.cpp library.
 """
 
 import math
 from typing import Any, Dict, Optional, Union
 
-from ._llama_compat import get_kv_type_enum, get_numa_value
-
 CTX_POLICIES = ("error", "trim", "compact")
 
-KV_TYPES: Dict[str, Optional[int]] = {
-    "f16": get_kv_type_enum("f16"),
-    "q8_0": get_kv_type_enum("q8_0"),
-    "q4_0": get_kv_type_enum("q4_0"),
-}
+_KV_TYPE_NAMES = frozenset({"f16", "q8_0", "q4_0"})
+_NUMA_MODE_NAMES = ("disabled", "distribute", "isolate", "numactl", "mirror")
 
-NUMA_MODES: Dict[str, Any] = {
-    "disabled": get_numa_value("disabled"),
-    "distribute": get_numa_value("distribute"),
-    "isolate": get_numa_value("isolate"),
-    "numactl": get_numa_value("numactl"),
-    "mirror": get_numa_value("mirror"),
-}
+
+def _build_kv_types() -> Dict[str, Optional[int]]:
+    from ._llama_compat import get_kv_type_enum
+
+    return {
+        "f16": get_kv_type_enum("f16"),
+        "q8_0": get_kv_type_enum("q8_0"),
+        "q4_0": get_kv_type_enum("q4_0"),
+    }
+
+
+def _build_numa_modes() -> Dict[str, Any]:
+    from ._llama_compat import get_numa_value
+
+    return {
+        "disabled": get_numa_value("disabled"),
+        "distribute": get_numa_value("distribute"),
+        "isolate": get_numa_value("isolate"),
+        "numactl": get_numa_value("numactl"),
+        "mirror": get_numa_value("mirror"),
+    }
+
+
+def __getattr__(name: str) -> Any:
+    if name == "KV_TYPES":
+        value = _build_kv_types()
+        globals()["KV_TYPES"] = value
+        return value
+    if name == "NUMA_MODES":
+        value = _build_numa_modes()
+        globals()["NUMA_MODES"] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -43,7 +68,7 @@ def _is_finite_number(value: Any) -> bool:
 def _normalize_kv_type(value: str) -> str:
     """Validate and normalize KV cache type."""
     cleaned = value.strip().lower()
-    if cleaned not in KV_TYPES:
+    if cleaned not in _KV_TYPE_NAMES:
         raise ValueError(f"Unsupported kv_type '{value}'. Choose from: f16, q8_0, q4_0")
     return cleaned
 
@@ -67,8 +92,8 @@ def _normalize_numa(value: Union[str, bool]) -> str:
         return "disabled"
     if cleaned in ("true", "1", "on", "yes"):
         return "distribute"
-    if cleaned not in NUMA_MODES:
-        modes = ", ".join(NUMA_MODES.keys())
+    if cleaned not in _NUMA_MODE_NAMES:
+        modes = ", ".join(_NUMA_MODE_NAMES)
         raise ValueError(f"Unsupported numa mode '{value}'. Choose from: {modes}")
     return cleaned
 

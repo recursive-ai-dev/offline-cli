@@ -14,7 +14,6 @@ tests patch them via ``clichat.chat.*``.
 """
 
 import copy
-import multiprocessing
 import secrets
 import time
 from pathlib import Path
@@ -29,6 +28,7 @@ from ._llama_compat import (
     safe_tokenize,
     set_context_threads,
 )
+from ._platform import available_cpu_count, release_unused_memory
 from .chat_templates import ChatTemplateMixin
 from .context_window import ContextOverflowError, ContextWindowMixin
 from .rag import format_rag_prompt, query_index
@@ -192,6 +192,9 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
     def close(self) -> None:
         """Explicitly free the loaded model and context from memory."""
         self._close_llm()
+        # Return freed heap pages to the OS so long-lived REPL/TUI processes do
+        # not accumulate fragmentation across model swaps (best-effort).
+        release_unused_memory()
 
     def _effective_seed(self) -> int:
         """Return explicit seed or generate a fresh random 32-bit seed when set to -1."""
@@ -1111,8 +1114,9 @@ class ChatSession(SessionStoreMixin, ChatTemplateMixin, ContextWindowMixin, Tool
     def _apply_runtime_threads(self) -> None:
         """Update llama.cpp thread counts on an active native context when applicable."""
         if self.llm is not None and isinstance(self.llm, _REAL_LLAMA_CLS):
-            n_threads = self.threads or max(multiprocessing.cpu_count() // 2, 1)
-            n_threads_batch = self.threads_batch or (self.threads or multiprocessing.cpu_count())
+            cpu = available_cpu_count()
+            n_threads = self.threads or max(cpu // 2, 1)
+            n_threads_batch = self.threads_batch or (self.threads or cpu)
             set_context_threads(self.llm, n_threads, n_threads_batch)
 
     def set_threads(self, value: int) -> int:

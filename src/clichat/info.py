@@ -5,12 +5,57 @@ import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import llama_cpp
-from llama_cpp import Llama
-
 from ._llama_compat import create_llama_instance, suppress_stdout_stderr
 
-_REAL_LLAMA_CLS = Llama
+# ``llama_cpp`` / ``Llama`` / ``_REAL_LLAMA_CLS`` are resolved lazily (PEP 562
+# plus the helpers below) so pure-Python GGUF header probing — ``clichat list``
+# filtering, model-kind classification — works without loading the native
+# library, and degrades gracefully when it is missing/unloadable (e.g. an
+# air-gapped kernel with no loadable modules for its GPU/accelerator stack).
+_llama_import_cache: List[Any] = []
+
+
+def _import_llama() -> Tuple[Any, Any]:
+    """Import (llama_cpp module, Llama class) once; (None, None) if unavailable."""
+    if not _llama_import_cache:
+        try:
+            import llama_cpp as _mod
+            from llama_cpp import Llama as _cls
+        except Exception:
+            _mod, _cls = None, None  # type: ignore[assignment]
+        _llama_import_cache.append((_mod, _cls))
+    return _llama_import_cache[0]
+
+
+def _resolve_llama() -> Tuple[Any, Any, Any]:
+    """Return (llama_cpp, Llama, _REAL_LLAMA_CLS) honouring module-global patches."""
+    mod = globals().get("llama_cpp")
+    cls = globals().get("Llama")
+    real = globals().get("_REAL_LLAMA_CLS")
+    if mod is None or cls is None or real is None:
+        loaded_mod, loaded_cls = _import_llama()
+        if mod is None:
+            mod = loaded_mod
+            globals()["llama_cpp"] = mod
+        if cls is None:
+            cls = loaded_cls
+            globals()["Llama"] = cls
+        if real is None:
+            real = loaded_cls
+            globals()["_REAL_LLAMA_CLS"] = real
+    return mod, cls, real
+
+
+def __getattr__(name: str) -> Any:
+    if name == "llama_cpp":
+        return _resolve_llama()[0]
+    if name == "Llama":
+        return _resolve_llama()[1]
+    if name == "_REAL_LLAMA_CLS":
+        return _resolve_llama()[2]
+    if name == "GGUF_FILE_TYPES":
+        return _ftype_map()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 KV_CACHE_BYTES_PER_ELEMENT: Dict[str, float] = {
     "f16": 2.0,
@@ -270,11 +315,14 @@ def _classify_tensors_and_arch(
 
 def _build_ftype_map() -> Dict[int, str]:
     """Build integer file_type -> human-readable quantization name map from llama_cpp."""
+    llama_cpp_mod = _resolve_llama()[0]
     mapping: Dict[int, str] = {}
-    for attr in dir(llama_cpp):
+    if llama_cpp_mod is None:
+        return mapping
+    for attr in dir(llama_cpp_mod):
         if not attr.startswith("LLAMA_FTYPE_"):
             continue
-        val = getattr(llama_cpp, attr, None)
+        val = getattr(llama_cpp_mod, attr, None)
         if not isinstance(val, int) or isinstance(val, bool):
             continue
         short = attr.removeprefix("LLAMA_FTYPE_")
@@ -288,7 +336,13 @@ def _build_ftype_map() -> Dict[int, str]:
     return mapping
 
 
-GGUF_FILE_TYPES: Dict[int, str] = _build_ftype_map()
+def _ftype_map() -> Dict[int, str]:
+    """Return the cached GGUF_FILE_TYPES map, building it (and llama_cpp) lazily."""
+    cached = globals().get("GGUF_FILE_TYPES")
+    if cached is None:
+        cached = _build_ftype_map()
+        globals()["GGUF_FILE_TYPES"] = cached
+    return cached
 
 _GGUF_SCALAR_STRUCTS: Dict[int, Tuple[str, int]] = {
     0: ("<B", 1),   # UINT8
@@ -641,8 +695,9 @@ def _infer_quantization(metadata: Dict[str, Any], model_path: Path) -> str:
     elif isinstance(raw_ftype, str) and raw_ftype.strip().isdigit():
         ftype_int = int(raw_ftype.strip())
 
-    if ftype_int is not None and ftype_int in GGUF_FILE_TYPES:
-        label = GGUF_FILE_TYPES[ftype_int]
+    ftype_map = _ftype_map()
+    if ftype_int is not None and ftype_int in ftype_map:
+        label = ftype_map[ftype_int]
         if label != "GUESSED":
             return label
 
@@ -1162,6 +1217,26 @@ def inspect_gguf(
             ubatch_size=ubatch_size,
             flash_attn=flash_attn,
             header_metadata=header_meta,
+        )
+
+    _, Llama, _REAL_LLAMA_CLS = _resolve_llama()
+    if Llama is None:
+        # Native llama.cpp unavailable (missing/unloadable): pure-Python header
+        # inspection still works; without a header there is nothing to report.
+        if header_meta is not None:
+            return extract_model_info(
+                None,
+                model_path,
+                target_ctx=target_ctx,
+                kv_type=kv_type,
+                batch_size=batch_size,
+                ubatch_size=ubatch_size,
+                flash_attn=flash_attn,
+                header_metadata=header_meta,
+            )
+        raise RuntimeError(
+            "llama-cpp-python is not available and the GGUF header could not be "
+            f"parsed for {model_path.name}"
         )
 
     llm: Any = None

@@ -57,6 +57,57 @@ from the stick, and fully offline:
 ./update-paths.sh --apply --mount   # update them all
 ```
 
+### Air-gapped & relocatable installs
+
+clichat is built for machines with **no networking** (including kernels built
+with `CONFIG_NET=n`) and **no loadable kernel modules**:
+
+- **Zero socket code** — the runtime source contains no `socket`,
+  `urllib.request`, `http.client`, or `multiprocessing` usage; CPU counts come
+  from `os.sched_getaffinity`/`os.cpu_count()` with a `1`-core fallback, and
+  memory probes (`/proc/self/status`, `getrusage`) degrade to `0` instead of
+  crashing when procfs or rusage is unavailable.
+- **Offline hard-lock** — importing `clichat` sets `HF_HUB_OFFLINE=1`,
+  `TRANSFORMERS_OFFLINE=1`, `HF_DATASETS_OFFLINE=1`, `NO_PROXY=*` (existing
+  user values win) and disables `.pyc` writes (`CLICHAT_WRITE_BYTECODE=1`
+  opts back in), so no code path attempts DNS, version checks, or downloads.
+  `run_command` children additionally have proxy/loader-injection env vars
+  stripped and run under a network namespace where available.
+- **No network tools are ever advertised** — every tool schema carries a
+  capability set (`offline` + `filesystem`/`compute`/`exec`/`read`/`write`);
+  `clichat.tools.filter_tool_schemas(..., exclude_capabilities={"exec"})`
+  strips capability classes from the model's context entirely.
+- **Lazy native imports** — `clichat --help`, `--version`, `list`, and
+  `config` never load llama.cpp/stable-diffusion.cpp/Textual; those load only
+  when the subcommand that needs them runs. A lean `--no-deps` install without
+  `textual`/`stable-diffusion-cpp-python` still supports `chat`/`ask`/`list`
+  (the TUI command then exits with a hint instead of a traceback), and GGUF
+  header inspection works even if the llama.cpp native library is missing.
+- **Relocatable state** — no path-patching scripts are needed at runtime:
+
+  | Var | Effect |
+  |---|---|
+  | `CLICHAT_HOME` | Root for sessions/prompts/indexes/tui + `config.toml` (+ `models/` when present) |
+  | `XDG_DATA_HOME` / `XDG_CONFIG_HOME` | Standard XDG roots (default `~/.local/share`, `~/.config`) |
+  | `CLICHAT_CONFIG` | Explicit config *file* path |
+  | `CLICHAT_MODEL_DIR` | GGUF discovery directory (beats `~/Downloads`) |
+  | `CLICHAT_PROMPT_DIR`, `CLICHAT_INDEX_DIR`, `CLICHAT_TUI_SESSION_DIR` | Per-feature directory overrides |
+  | `CLICHAT_WRITE_BYTECODE=1` | Re-enable `.pyc` writes on the target filesystem |
+
+  With none of these set, all paths are exactly the historical defaults.
+  `install.sh`/`update-paths.sh` remain only as install/USB-stick sync tools.
+
+- **Offline release artifacts** — build a wheelhouse on a connected machine
+  (`pip download . -d wheelhouse` plus its dependencies, or
+  `./install.sh --wheels`), then install on the target with
+  `pip install --no-index --find-links wheelhouse clichat`. Source
+  distributions exclude `__pycache__`, `*.pyc`, and egg-info build trees
+  (see `MANIFEST.in`); wheels contain only the `clichat` package.
+
+Note: the Textual TUI needs a working asyncio loop; on a `CONFIG_NET=n`
+kernel where asyncio cannot start, use the classic socket-free REPL
+(`clichat chat`), which shares the same tools/session machinery.
+
 ## Usage
 
 ### 1. Download a GGUF model

@@ -30,6 +30,10 @@ dependencies = [
 
 [project.optional-dependencies]
 image = ["stable-diffusion-cpp-python>=0.4.0"]
+# Textual is also a core dependency (bare `clichat` launches the TUI), but the
+# extra documents the lean-install tier: with --no-deps, every non-TUI command
+# works without it, and `clichat chat` is the fallback REPL.
+tui = ["textual>=0.80.0"]
 dev = ["pytest>=8.0.0", "ruff>=0.4.0"]
 
 [project.urls]

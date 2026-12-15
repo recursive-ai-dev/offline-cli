@@ -173,34 +173,25 @@ def _resolve_output_targets(
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     supported_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
 
-    if output_arg is None:
-        base_dir = output_dir.expanduser()
+    def _auto_names(base: Path) -> List[Path]:
         targets: List[Path] = []
         for idx in range(batch_count):
             img_seed = seed + idx if batch_count > 1 else seed
             suffix_idx = "" if batch_count == 1 else f"_{idx + 1}"
-            candidate = base_dir / f"clichat_{ts}_{img_seed}{suffix_idx}.png"
+            candidate = base / f"clichat_{ts}_{img_seed}{suffix_idx}.png"
             counter = 2
             while candidate.exists() or candidate in targets:
-                candidate = base_dir / f"clichat_{ts}_{img_seed}{suffix_idx}_{counter}.png"
+                candidate = base / f"clichat_{ts}_{img_seed}{suffix_idx}_{counter}.png"
                 counter += 1
             targets.append(candidate)
         return targets
 
+    if output_arg is None:
+        return _auto_names(output_dir.expanduser())
+
     expanded = output_arg.expanduser()
-    treat_as_dir = expanded.is_dir() or str(output_arg).endswith(("/", "\\"))
-    if treat_as_dir:
-        targets = []
-        for idx in range(batch_count):
-            img_seed = seed + idx if batch_count > 1 else seed
-            suffix_idx = "" if batch_count == 1 else f"_{idx + 1}"
-            candidate = expanded / f"clichat_{ts}_{img_seed}{suffix_idx}.png"
-            counter = 2
-            while candidate.exists() or candidate in targets:
-                candidate = expanded / f"clichat_{ts}_{img_seed}{suffix_idx}_{counter}.png"
-                counter += 1
-            targets.append(candidate)
-        return targets
+    if expanded.is_dir() or str(output_arg).endswith(("/", "\\")):
+        return _auto_names(expanded)
 
     ext = expanded.suffix.lower()
     if not ext:

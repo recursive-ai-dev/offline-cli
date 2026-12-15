@@ -12,3 +12,6 @@
 
 ## tui.py sweep
 - Narrowed three widget-lookup `except Exception` guards to `NoMatches` so real bugs are no longer swallowed. Remaining broad catches are intentional cleanup/defensive paths.
+
+## image_gen.py sweep
+- Deduplicated the auto-named output path logic in `_resolve_output_targets` (identical behaviour). Reviewed progress-callback locking, atomic saves, model reload rollback: no defects found.

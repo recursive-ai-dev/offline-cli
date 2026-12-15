@@ -718,6 +718,75 @@ def test_load_session_accepts_structured_content_parts(tmp_path):
     assert any(m.get("content") == "hello" for m in session.messages)
 
 
+def test_tool_loop_empty_finalize_falls_back_to_stop_note(tmp_path):
+    responses = [_native_tool_chunks("calc", '{"expression": "1+1"}', tid=f"tc_{i}") for i in range(5)]
+    responses.append(_text_chunks(""))  # finalize summary comes back empty
+    llm = _fake_llm(responses)
+    session = _make_session(llm)
+    reply = session.chat_with_tools(
+        "Loop please", approval_fn=lambda n, a: True, tools_root=tmp_path,
+    )
+    assert reply == "Stopped: repeated tool loop detected."
+    # Transcript committed (not rolled back to just the system prompt):
+    assert any("Loop please" in str(m.get("content", "")) for m in session.messages)
+
+
+# --------------------------------------------------------------------------- #
+# packaging invariants: bounded deps + single-sourced version
+# --------------------------------------------------------------------------- #
+
+def test_dependency_specs_are_bounded_and_consistent():
+    from importlib.metadata import version as pkg_version
+
+    import tomllib
+
+    Requirement = pytest.importorskip("packaging.requirements").Requirement
+    canonicalize_name = pytest.importorskip("packaging.utils").canonicalize_name
+
+    root = Path(__file__).resolve().parent.parent
+    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+
+    def _specs(deps):
+        out = {}
+        for dep in deps:
+            req = Requirement(dep)
+            out[canonicalize_name(req.name)] = req
+        return out
+
+    core = _specs(data["project"]["dependencies"])
+    extras = {}
+    for extra_deps in data["project"]["optional-dependencies"].values():
+        extras.update(_specs(extra_deps))
+    build = _specs(data["build-system"]["requires"])
+
+    for group in (core, extras, build):
+        for name, req in group.items():
+            assert "<" in str(req.specifier), f"{name} lacks an upper bound: {req}"
+    for name, req in extras.items():
+        if name in core:
+            assert str(req.specifier) == str(core[name].specifier), (
+                f"extra/core spec mismatch for {name}"
+            )
+    # Installed environment must satisfy the declared (capped) specs.
+    for group in (core, extras, build):
+        for name, req in group.items():
+            try:
+                installed = pkg_version(name)
+            except Exception:
+                continue
+            assert req.specifier.contains(installed, prereleases=True), (
+                f"installed {name}=={installed} outside declared {req.specifier}"
+            )
+
+
+def test_version_is_single_sourced_from_metadata():
+    from importlib.metadata import version as pkg_version
+
+    import clichat
+
+    assert clichat.__version__ == pkg_version("clichat")
+
+
 # --------------------------------------------------------------------------- #
 # misc: atomic writes, calc, digits, paths, models, prompts, env, terminal
 # --------------------------------------------------------------------------- #

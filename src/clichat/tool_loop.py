@@ -380,6 +380,24 @@ class ToolLoopMixin:
                 )
                 final_text = collected_final.visible.strip()
 
+        if (
+            not final_text
+            and not overflowed
+            and halt_reason != "cancelled"
+            and not (cancel_event is not None and cancel_event.is_set())
+            and (len(convo) > initial_convo_len or halt_reason is not None)
+        ):
+            # Finalize produced nothing (empty/tool-only reply): commit a
+            # stop-note (mirroring agent_runner) instead of a blank reply
+            # that would roll back the whole tool transcript. Cancelled
+            # turns stay empty by design; halt_reason None here means the
+            # round budget ran out.
+            final_text = {
+                "loop_detected": "Stopped: repeated tool loop detected.",
+                "time_budget": "Stopped: time budget exhausted.",
+                None: "Reached maximum tool rounds.",
+            }.get(halt_reason, "No response produced.")
+
         if transcript_out is not None:
             transcript_start = next(
                 (i + 1 for i in range(len(convo) - 1, -1, -1) if convo[i].get("_clichat_turn_start")),

@@ -176,6 +176,8 @@ clichat ask --json-schema ./schema.json "Extract entities from: ..."
 clichat ask --grammar ./reply.gbnf --stop "\n" "Answer yes or no"
 ```
 
+Piped stdin and `--grammar`/`--json-schema` files are read through the same 4 MiB bounded, UTF-8-checked reader as `--file` attachments — an oversize or binary pipe exits cleanly with an error instead of consuming unbounded memory.
+
 ### 6. Persistent Configuration & Presets
 
 Create and inspect `~/.config/clichat/config.toml` (override path via `CLICHAT_CONFIG`; unknown keys produce a startup warning):
@@ -202,7 +204,7 @@ min_p = 0.02
 repeat_penalty = 1.15
 ```
 
-CLI flags always override `config.toml` and presets.
+CLI flags always override `config.toml` and presets. Config, preset, and prompt-card sampling values are range- and finiteness-checked at load (e.g. `temperature` 0–2, `top_p`/`min_p` 0–1, positive `ctx_size`, `ubatch_size ≤ batch_size`, valid `ctx_policy`/`kv_type`): an invalid value fails with a `Config '<key>' ...` error naming the key instead of exploding later or being silently clamped.
 
 ## Interactive Commands
 
@@ -269,6 +271,9 @@ clichat chat --tools --tools-root .
 clichat ask --tools --tools-root . "Find TODOs in clichat/"
 
 # Benchmark CPU pp/tg speed, TTFT, and peak RSS across ctx & threads
+# (one unloadable model/config yields an error row; the sweep continues.
+# "Peak RSS (proc.)" is the process high-water mark; per-row rss_delta_bytes
+# in --json-out is the per-config delta.)
 clichat bench 1 --ctx 2048,4096 --threads 4,8 --json-out bench.json
 
 # Run reproducible dataset evaluation across models/quantizations
@@ -293,6 +298,8 @@ clichat imagine "neon cyberpunk street" -m flux-Q4_K.gguf \
 ```
 
 Image mode interactive commands: `/neg`, `/size <WxH>`, `/steps`, `/cfg`, `/sampler`, `/scheduler`, `/seed`, `/output`, `/set`, `/params`, `/history`, `/regen`, `/info`, `/model` (supports switching between LLM and image GGUFs mid-session), `/exit`. Generation reports per-step sampling and VAE decode progress (using a live progress bar on interactive terminals and line-by-line step output on non-interactive or dumb terminals).
+
+Generation parameters are bounded (dimension ≤ 4096 and ≤ 8.4 MP total, steps ≤ 200, batch ≤ 16, cfg/guidance ≤ 50, clip-skip −1…24) so a typo fails validation instead of OOM-ing the native backend, and outputs are non-clobbering: an explicit `-o` path that already exists (or appears during generation) is preserved and a `_2`/`_3` sibling is written instead.
 
 ## Options
 
